@@ -221,7 +221,7 @@ class GrabberMonitorTests(GrabberTestCase):
     async def test_return_burst_falls_back_to_next_available_candidate(self) -> None:
         config = self.make_config()
         config.return_monitor_enabled = True
-        config.sold_out_burst_attempts = 1
+        config.sold_out_burst_attempts = 2
         config.max_attempts = 6
         config.monitor_end_time = self.future_time()
         grabber = Grabber(config)
@@ -276,7 +276,7 @@ class GrabberMonitorTests(GrabberTestCase):
         config = self.make_config()
         config.return_monitor_enabled = True
         config.return_monitor_sku_ids = [301, 302]
-        config.sold_out_burst_attempts = 1
+        config.sold_out_burst_attempts = 2
         config.max_attempts = 6
         config.monitor_end_time = self.future_time()
         grabber = Grabber(config)
@@ -343,6 +343,48 @@ class GrabberMonitorTests(GrabberTestCase):
         self.assertIn(301, attempted_skus)
         self.assertEqual(attempted_skus[-1], 302)
         self.assertTrue(grabber.status.success)
+
+    async def _assert_return_burst_limit_before_candidate_change(self, return_code: int) -> None:
+        config = self.make_config()
+        config.return_monitor_enabled = True
+        config.sold_out_burst_attempts = 1
+        config.max_attempts = 8
+        grabber = Grabber(config)
+        grabber._client = FakeBiliClient(config.cookie)
+        buyers = [ticket.Buyer(buyer_id=1, name="Alice", tel="1", id_card="id")]
+        primary = TicketTarget(200, 300, "primary", 8800)
+        first = TicketTarget(200, 301, "balcony", 6800)
+        second = TicketTarget(200, 302, "vip", 9800)
+        candidates = [first, second] if return_code == 100009 else [first]
+        wait_for_return = AsyncMock(side_effect=[candidates, []])
+        refresh_targets = AsyncMock(return_value=[second])
+
+        async def create_side_effect(*args, **kwargs):
+            code = 100009 if args[3] == primary.sku_id else return_code
+            return ticket.CreateResult(code=code, message="库存不足" if code == 100009 else "系统繁忙")
+
+        create_order = AsyncMock(side_effect=create_side_effect)
+        with (
+            patch.object(ReturnTicketMonitor, "wait_for_return_ticket", new=wait_for_return),
+            patch.object(ReturnTicketMonitor, "refresh_return_targets", new=refresh_targets),
+            patch("app.grabber.ticket.prepare_order", new=AsyncMock(return_value=ok_prepare())),
+            patch("app.grabber.ticket.create_order", new=create_order),
+            patch("app.grabber.asyncio.sleep", new=AsyncMock()),
+        ):
+            await grabber._run_order_loop(
+                buyers, primary, datetime.now().astimezone() + timedelta(minutes=5)
+            )
+
+        self.assertEqual([call.args[3] for call in create_order.await_args_list], [300, 300, 301])
+        self.assertEqual(wait_for_return.await_count, 2)
+        refresh_targets.assert_not_awaited()
+        self.assertLess(grabber.status.attempts, config.max_attempts)
+
+    async def test_return_burst_limit_prevents_sold_out_candidate_switch(self) -> None:
+        await self._assert_return_burst_limit_before_candidate_change(100009)
+
+    async def test_return_burst_limit_prevents_100001_candidate_refresh(self) -> None:
+        await self._assert_return_burst_limit_before_candidate_change(100001)
 
     async def test_return_monitor_runs_initial_burst_before_monitoring(self) -> None:
         config = self.make_config()

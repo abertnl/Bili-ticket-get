@@ -73,3 +73,67 @@ class NotifyTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.notify.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
             with self.assertRaisesRegex(RuntimeError, "未授权"):
                 await notify._send_imessage("+15555550123", "会员购订单待支付", "请及时支付")
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status_code: int, payload: dict | None = None) -> None:
+        self.status_code = status_code
+        self.payload = payload or {}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        return self.payload
+
+
+class _FakeHTTPClient:
+    def __init__(self, response: _FakeHTTPResponse) -> None:
+        self.response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        return None
+
+    async def get(self, *args, **kwargs):
+        return self.response
+
+    async def post(self, *args, **kwargs):
+        return self.response
+
+
+class NotifyHTTPResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bark_rejects_http_error(self) -> None:
+        response = _FakeHTTPResponse(500)
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(response)):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                await notify._send_bark("https://api.day.app/key", "title", "body")
+
+    async def test_bark_rejects_business_error(self) -> None:
+        response = _FakeHTTPResponse(200, {"code": 500, "message": "bad key"})
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(response)):
+            with self.assertRaisesRegex(RuntimeError, "bad key"):
+                await notify._send_bark("https://api.day.app/key", "title", "body")
+
+    async def test_serverchan_rejects_http_error(self) -> None:
+        response = _FakeHTTPResponse(429)
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(response)):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                await notify._send_serverchan("SCT-key", "title", "body")
+
+    async def test_serverchan_rejects_business_error(self) -> None:
+        response = _FakeHTTPResponse(200, {"code": 40001, "message": "invalid key"})
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(response)):
+            with self.assertRaisesRegex(RuntimeError, "invalid key"):
+                await notify._send_serverchan("SCT-key", "title", "body")
+
+    async def test_successful_channels_do_not_raise(self) -> None:
+        bark = _FakeHTTPResponse(200, {"code": 200})
+        serverchan = _FakeHTTPResponse(200, {"code": 0})
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(bark)):
+            await notify._send_bark("https://api.day.app/key", "title", "body")
+        with patch("app.notify.httpx.AsyncClient", return_value=_FakeHTTPClient(serverchan)):
+            await notify._send_serverchan("SCT-key", "title", "body")

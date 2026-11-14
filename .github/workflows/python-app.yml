@@ -31,3 +31,9 @@ jobs:
       run: uv run --with flake8 flake8 .
     - name: Test with pytest
       run: uv run pytest
+    - name: Set up Node.js for frontend tests
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Test frontend behavior
+      run: node --experimental-vm-modules --test tests/frontend/test_*.mjs

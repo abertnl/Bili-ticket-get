@@ -218,3 +218,15 @@ class GrabberPrepareTests(GrabberTestCase):
 
         self.assertEqual(get_buyers.await_count, 1)
         sleep_mock.assert_not_awaited()
+
+    async def test_time_sync_failure_keeps_previous_offset(self) -> None:
+        grabber = Grabber(self.make_config())
+        grabber._client = AsyncMock()
+        grabber._client.sync_server_time = AsyncMock(side_effect=[250, None, RuntimeError("down")])
+
+        await grabber._sync_server_time("启动时")
+        self.assertEqual(grabber.status.time_offset_ms, 250)
+        await grabber._sync_server_time("开抢前")
+        self.assertEqual(grabber.status.time_offset_ms, 250)
+        await grabber._sync_server_time("再次同步")
+        self.assertEqual(grabber.status.time_offset_ms, 250)

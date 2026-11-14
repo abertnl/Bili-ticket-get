@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -45,8 +46,9 @@ class ManualSolver:
     3. 用户完成后，Web 层调用 :meth:`submit` 回填 validate/seccode，唤醒 Future。
     """
 
-    def __init__(self, timeout: float = 180.0) -> None:
+    def __init__(self, timeout: float = 180.0, *, on_change: Callable[[], None] | None = None) -> None:
         self.timeout = timeout
+        self._on_change = on_change or (lambda: None)
         self._future: asyncio.Future[GeetestResult] | None = None
         self._challenge: GeetestChallenge | None = None
 
@@ -72,10 +74,12 @@ class ManualSolver:
         self._future = loop.create_future()
         self._challenge = challenge
         try:
+            self._on_change()
             return await asyncio.wait_for(self._future, timeout=self.timeout)
         finally:
             self._challenge = None
             self._future = None
+            self._on_change()
 
 
 class RrocrSolver:
@@ -108,9 +112,11 @@ class RrocrSolver:
         return GeetestResult(validate=d["validate"], seccode=d.get("seccode", d["validate"] + "|jordan"))
 
 
-def build_solver(mode: str, rrocr_token: str = "") -> CaptchaSolver:
+def build_solver(
+    mode: str, rrocr_token: str = "", *, on_change: Callable[[], None] | None = None
+) -> CaptchaSolver:
     """根据配置构建求解器。"""
 
     if mode == "rrocr" and rrocr_token:
         return RrocrSolver(rrocr_token)
-    return ManualSolver()
+    return ManualSolver(on_change=on_change)

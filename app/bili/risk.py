@@ -56,8 +56,20 @@ class RiskHandler:
         return inner["grisk_id"]
 
     async def handle(self, client: BiliClient, v_voucher: str) -> str:
-        """执行完整风控流程，返回 gaia_vtoken（grisk_id）。"""
+        """执行完整风控流程，返回 gaia_vtoken（grisk_id）。
 
+        风控流程中的网络抖动、第三方打码异常或响应格式异常都不应终止整个
+        抢票任务；统一包装成 ``RiskError``，由抢票层决定是否继续重试。
+        """
+
+        try:
+            return await self._handle(client, v_voucher)
+        except RiskError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise RiskError(f"风控处理异常: {exc}") from exc
+
+    async def _handle(self, client: BiliClient, v_voucher: str) -> str:
         reg = await self._register(client, v_voucher)
         if reg.get("type") != "geetest" or not reg.get("geetest"):
             raise RiskError("该风控无法通过极验解除（可能需要更换 IP/设备）")

@@ -132,6 +132,24 @@ uv run main.py
 - **数据模型** — Pydantic v2
 - **包管理** — uv
 
+## 开发验证
+
+后端与静态检查：
+
+```bash
+uv sync --locked
+uv run --with flake8 flake8 .
+uv run pytest
+```
+
+前端行为测试使用 Node.js 22+ 自带的测试工具，不需要安装 npm 依赖：
+
+```bash
+node --experimental-vm-modules --test tests/frontend/test_*.mjs
+```
+
+Node.js 仅用于开发测试，运行应用仍只需 Python 和 uv。
+
 ## 常见问题
 
 | 现象 | 解决方法 |

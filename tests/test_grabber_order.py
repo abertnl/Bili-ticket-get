@@ -137,6 +137,7 @@ class GrabberOrderTests(GrabberTestCase):
             ),
             patch("app.grabber.ticket.create_order", new=create_order),
             patch("app.grabber.asyncio.sleep", new=AsyncMock()),
+            patch("app.grabber.notify.send_all", new=AsyncMock()) as send_all,
         ):
             await grabber._run()
 
@@ -147,6 +148,9 @@ class GrabberOrderTests(GrabberTestCase):
         self.assertGreaterEqual(grabber.status.last_attempt_ms, 0)
         self.assertGreaterEqual(grabber.status.avg_attempt_ms, 0)
         self.assertTrue(any("create 异常" in event.get("message", "") for event in events))
+        send_all.assert_awaited_once()
+        self.assertEqual(send_all.await_args.args[1], "会员购抢票任务结束")
+        self.assertIn("达到最大尝试次数", send_all.await_args.args[2])
 
     async def test_create_network_errors_use_exponential_backoff(self) -> None:
         config = self.make_config()

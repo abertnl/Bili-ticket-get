@@ -9,6 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import server
 from app.admin_auth import ADMIN_COOKIE_NAME, AUTH_FAILURE_LIMIT
 from app.config import AppConfig, NotifyConfig, ServerConfig
+from app.grabber import Grabber
 
 
 class ServerConfigTests(unittest.TestCase):
@@ -25,6 +26,7 @@ class ServerConfigTests(unittest.TestCase):
             server=ServerConfig(admin_token=self.admin_token),
         )
         server.state.grabber = None
+        server.state.starting = False
         server.admin_auth.failures.clear()
         self.client = TestClient(server.app, headers={"X-Admin-Token": self.admin_token})
 
@@ -112,8 +114,26 @@ class ServerConfigTests(unittest.TestCase):
 
         self.assertEqual(cm.exception.code, 1008)
 
-        with plain_client.websocket_connect("/ws", headers={"X-Admin-Token": self.admin_token}):
-            pass
+        with plain_client.websocket_connect("/ws", headers={"X-Admin-Token": self.admin_token}) as websocket:
+            snapshot = websocket.receive_json()
+        self.assertEqual(snapshot["type"], "status")
+        self.assertFalse(snapshot["running"])
+        self.assertEqual(snapshot["phase"], "idle")
+
+    def test_websocket_reconnect_restores_order_created_while_disconnected(self) -> None:
+        server.state.grabber = Grabber(server.state.config)
+        with self.client.websocket_connect("/ws") as websocket:
+            self.assertFalse(websocket.receive_json()["success"])
+
+        server.state.grabber.status.success = True
+        server.state.grabber.status.order_id = "order-123"
+        server.state.grabber.status.payment_url = "https://example.test/pay/order-123"
+        with self.client.websocket_connect("/ws") as websocket:
+            snapshot = websocket.receive_json()
+
+        self.assertTrue(snapshot["success"])
+        self.assertEqual(snapshot["order_id"], "order-123")
+        self.assertEqual(snapshot["payment_url"], "https://example.test/pay/order-123")
 
     def test_cross_origin_api_and_websocket_are_rejected(self) -> None:
         server.state.config = AppConfig(
@@ -311,6 +331,105 @@ class ServerConfigTests(unittest.TestCase):
         self.assertEqual(response.json()["ok"], False)
         self.assertIn("监控截止时间格式无效", response.json()["message"])
         self.assertIsNone(server.state.grabber)
+
+    def test_grab_start_runs_preflight_before_starting(self) -> None:
+        server.state.config = AppConfig(
+            cookie="SESSDATA=secret; bili_jct=csrf; DedeUserID=1",
+            project_id=100,
+            screen_id=200,
+            sku_id=300,
+            buyer_ids=[1],
+            count=1,
+            server=ServerConfig(admin_token=self.admin_token),
+        )
+        grabber = AsyncMock()
+
+        with (
+            patch("app.server.preflight_grab_config", new=AsyncMock(return_value=None)) as preflight,
+            patch.object(server.state, "new_grabber", return_value=grabber) as new_grabber,
+        ):
+            response = self.client.post("/api/grab/start")
+
+        self.assertEqual(response.status_code, 200)
+        preflight.assert_awaited_once_with(server.state.config)
+        new_grabber.assert_called_once()
+        grabber.start.assert_awaited_once()
+
+    def test_grab_start_does_not_start_when_preflight_fails(self) -> None:
+        server.state.config = AppConfig(
+            cookie="SESSDATA=secret; bili_jct=csrf; DedeUserID=1",
+            project_id=100,
+            screen_id=200,
+            sku_id=300,
+            buyer_ids=[1],
+            count=1,
+            server=ServerConfig(admin_token=self.admin_token),
+        )
+
+        with patch(
+            "app.server.preflight_grab_config",
+            new=AsyncMock(return_value="Cookie 已失效，请重新登录"),
+        ):
+            with patch.object(server.state, "new_grabber") as new_grabber:
+                response = self.client.post("/api/grab/start")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Cookie 已失效", response.json()["message"])
+        new_grabber.assert_not_called()
+        self.assertFalse(server.state.starting)
+
+    def test_grab_start_rejects_while_preflight_is_running(self) -> None:
+        server.state.config = AppConfig(
+            cookie="SESSDATA=secret; bili_jct=csrf; DedeUserID=1",
+            project_id=100,
+            screen_id=200,
+            sku_id=300,
+            buyer_ids=[1],
+            count=1,
+            server=ServerConfig(admin_token=self.admin_token),
+        )
+        server.state.starting = True
+        try:
+            with patch(
+                "app.server.preflight_grab_config",
+                new=AsyncMock(return_value=None),
+            ) as preflight:
+                response = self.client.post("/api/grab/start")
+        finally:
+            server.state.starting = False
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["ok"])
+        self.assertIn("已经在抢票中", response.json()["message"])
+        preflight.assert_not_awaited()
+
+    def test_notify_test_rejects_when_no_channel_configured(self) -> None:
+        server.state.config = AppConfig(server=ServerConfig(admin_token=self.admin_token))
+
+        response = self.client.post("/api/notify/test")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("尚未配置", response.json()["message"])
+
+    def test_notify_test_sends_to_configured_channels(self) -> None:
+        with patch("app.server.notify.send_all", new=AsyncMock()) as send_all:
+            response = self.client.post("/api/notify/test")
+
+        self.assertEqual(response.status_code, 200)
+        send_all.assert_awaited_once()
+        args = send_all.await_args.args
+        self.assertEqual(args[0].bark_url, "https://api.day.app/bark-secret")
+        self.assertIn("测试推送", args[1])
+
+    def test_notify_test_returns_502_on_delivery_failure(self) -> None:
+        with patch(
+            "app.server.notify.send_all",
+            new=AsyncMock(side_effect=RuntimeError("Bark: HTTP 500")),
+        ):
+            response = self.client.post("/api/notify/test")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("测试推送失败", response.json()["message"])
 
     def test_grab_report_returns_empty_summary_without_run(self) -> None:
         response = self.client.get("/api/grab/report")

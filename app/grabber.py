@@ -15,7 +15,7 @@ from .bili import ticket
 from .bili.captcha import ManualSolver, build_solver
 from .bili.client import BiliClient
 from .bili.errors import ResultKind
-from .bili.risk import RiskError, RiskHandler
+from .bili.risk import RiskHandler
 from .config import AppConfig
 from .grab_clock import GrabClock
 from .grab_context import GrabContext
@@ -37,6 +37,9 @@ EventCallback = Callable[[dict[str, Any]], None]
 
 TELEMETRY_DIR = Path("runtime/grab-runs")
 
+# 时间同步最多会发 5 次、每次 2s 超时；剩余时间不足时跳过，避免耽误开抢。
+MIN_SECONDS_FOR_TIME_SYNC = 12.0
+
 
 class Grabber:
     """单账号抢票任务。"""
@@ -44,7 +47,7 @@ class Grabber:
     def __init__(self, config: AppConfig, on_event: EventCallback | None = None) -> None:
         self.config = config
         self.on_event = on_event or (lambda e: None)
-        self.solver = build_solver(config.captcha_mode, config.rrocr_token)
+        self.solver = build_solver(config.captcha_mode, config.rrocr_token, on_change=self._captcha_state_changed)
         self.risk = RiskHandler(self.solver)
         self._task: asyncio.Task | None = None
         self._reset_run_state()
@@ -62,6 +65,14 @@ class Grabber:
 
     def _emit_status(self) -> None:
         self.on_event({"type": "status", **self.status.to_dict()})
+
+    async def _send_notification(self, title: str, body: str) -> None:
+        """发送一条推送；推送失败只记日志，不改变抢票结果。"""
+
+        try:
+            await notify.send_all(self.config.notify, title, body)
+        except Exception as exc:  # noqa: BLE001
+            self._emit(f"推送失败: {exc}", "warn")
 
     def _set_phase(self, phase: GrabPhase) -> None:
         self.status.phase = self.strategy.set_phase(phase)
@@ -84,6 +95,11 @@ class Grabber:
         self._ctx.client = value
 
     # ---- 人工验证码交互（供 server 调用） ----
+    def _captcha_state_changed(self) -> None:
+        # 只在挑战可读取后通知前端；提交、超时及取消也同步清理弹窗。
+        self.status.waiting_captcha = self.captcha_pending() is not None
+        self._emit_status()
+
     def captcha_pending(self) -> dict[str, str] | None:
         if isinstance(self.solver, ManualSolver):
             cur = self.solver.current()
@@ -253,6 +269,7 @@ class Grabber:
         self._tokens = PrepareTokenCache()
         self._clock = GrabClock(self.config, self._emit, self._set_phase)
         self._recorder = RunRecorder()
+        self._captcha_notified = False
         self._ctx = GrabContext(
             config=self.config,
             status=self.status,
@@ -268,22 +285,34 @@ class Grabber:
         self._executor = OrderExecutor(self._ctx, self._invoke_risk_handler)
         self._primary_target: TicketTarget | None = None
 
+    async def _sync_server_time(self, label: str) -> None:
+        """同步服务端时间偏移；失败时保留当前偏移，不影响抢票。"""
+
+        if not self.config.time_sync_enabled or self._client is None:
+            return
+        if not hasattr(self._client, "sync_server_time"):
+            return
+        try:
+            offset_ms = await self._client.sync_server_time()
+        except Exception as exc:  # noqa: BLE001
+            self._emit(f"{label}服务端时间同步失败，保留当前偏移: {exc}", "warn")
+            return
+        if offset_ms is None:
+            self._emit(f"{label}服务端时间同步不可信，保留当前偏移", "warn")
+            return
+        self._emit(f"{label}服务端时间偏移估算 {offset_ms}ms", "info")
+        self.status.time_offset_ms = offset_ms
+        self._clock.set_offset_ms(offset_ms)
+        self._emit_status()
+
     async def _prepare_run(self) -> tuple[list[ticket.Buyer], TicketTarget, datetime | None]:
         """预热连接、解析购票信息，然后等待开抢。"""
 
         assert self._client is not None
         start_target = self._clock.parse(self.config.start_time, "开抢时间")
-        if self.config.time_sync_enabled and hasattr(self._client, "sync_server_time"):
-            try:
-                offset_ms = await self._client.sync_server_time()
-            except Exception as exc:  # noqa: BLE001
-                offset_ms = 0
-                self._emit(f"服务端时间同步失败，将使用本机时间: {exc}", "warn")
-            else:
-                self._emit(f"服务端时间偏移估算 {offset_ms}ms", "info")
-            self.status.time_offset_ms = offset_ms
-            self._clock.set_offset_ms(offset_ms)
-            self._emit_status()
+        # 立即开抢或剩余时间太短时不等待时间同步，优先保证首单请求。
+        if start_target is not None and self._clock.remaining_seconds(start_target) > MIN_SECONDS_FOR_TIME_SYNC:
+            await self._sync_server_time("启动时")
 
         self._set_phase(GrabPhase.PREWARM)
         await self._clock.wait_until_prewarm(start_target)
@@ -316,6 +345,11 @@ class Grabber:
                 raise RuntimeError("监控截止时间已过期")
 
         buyers, pay_money = await self._resolve_prewarm_data()
+        if start_target is not None:
+            remaining = self._clock.remaining_seconds(start_target)
+            if remaining > MIN_SECONDS_FOR_TIME_SYNC:
+                # 预热/解析数据可能耗时，开抢前再校准一次，避免使用过期的偏移。
+                await self._sync_server_time("开抢前")
         self._ctx.current_pay_money = pay_money
         primary_target = self._primary_target or TicketTarget(
             screen_id=self.config.screen_id,
@@ -398,6 +432,11 @@ class Grabber:
                     self.config.return_monitor_enabled and self.strategy.in_return_burst()
                 )
                 burst_decision = self.strategy.record_attempt(result)
+                # 冲刺额度先于候选切换生效，避免结束后继续使用已清空的 burst。
+                if burst_decision.finished:
+                    self._record_burst_finish(burst_decision)
+                    next_burst_pause = self._burst_pause_seconds(burst_decision, result)
+                    break
                 sold_out_result = (
                     result.outcome is AttemptOutcome.SOLD_OUT or result.kind is ResultKind.SOLD_OUT
                 )
@@ -414,7 +453,7 @@ class Grabber:
                             "warn",
                         )
                         continue
-                    if not burst_decision.finished and self.status.attempts < self.config.max_attempts:
+                    if self.status.attempts < self.config.max_attempts:
                         await self._sleep_continue_burst()
                         continue
                 if result.code == 100001 and return_burst_active and not refreshed_return_targets:
@@ -431,10 +470,6 @@ class Grabber:
                             "info",
                         )
                         continue
-                if burst_decision.finished:
-                    self._record_burst_finish(burst_decision)
-                    next_burst_pause = self._burst_pause_seconds(burst_decision, result)
-                    break
                 if sold_out_result and self.config.return_monitor_enabled:
                     if self.status.attempts < self.config.max_attempts:
                         await self._sleep_continue_burst()
@@ -460,6 +495,7 @@ class Grabber:
             buyers, primary_target, deadline = await self._prepare_run()
             await self._run_order_loop(buyers, primary_target, deadline)
         except asyncio.CancelledError:
+            self.status.finished_reason = "已手动停止"
             self._emit("已手动停止", "warn")
             raise
         except Exception as exc:  # noqa: BLE001
@@ -470,6 +506,12 @@ class Grabber:
             self._set_phase(GrabPhase.FINISHED)
             self._recorder.record(self.status, "run_finish", outcome=self.status.finished_reason or "finished")
             self._emit_status()
+            if not self.status.success and self.status.finished_reason != "已手动停止":
+                reason = self.status.finished_reason or "任务已结束"
+                await self._send_notification(
+                    "会员购抢票任务结束",
+                    f"{reason}\n已尝试 {self.status.attempts} 次。",
+                )
             if self._client:
                 await self._client.aclose()
                 self._client = None
@@ -480,15 +522,21 @@ class Grabber:
             return False
         self._emit("触发风控，开始人机验证…", "warn")
         self._set_phase(GrabPhase.CAPTCHA)
-        self.status.waiting_captcha = True
         self._emit_status()
+        if isinstance(self.solver, ManualSolver) and not self._captcha_notified:
+            self._captcha_notified = True
+            await self._send_notification(
+                "会员购抢票需要人工验证",
+                "抢票触发风控，请尽快打开抢票页面完成验证，否则本次尝试会失败。",
+            )
         try:
             assert self._client is not None
             grisk_id = await self.risk.handle(self._client, v_voucher)
             extra_params["gaia_vtoken"] = grisk_id
             self._emit("人机验证通过，恢复抢票", "success")
             return True
-        except (RiskError, asyncio.TimeoutError) as exc:
+        except Exception as exc:  # noqa: BLE001
+            # 风控只是单次尝试失败，不能因此终止整个抢票任务。
             self._emit(f"风控处理失败: {exc}", "error")
             return False
         finally:

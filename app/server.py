@@ -14,8 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from .bili import auth, ticket
-from .bili.client import BiliClient
+from . import notify
 from .admin_auth import (
     ADMIN_COOKIE_NAME,
     AUTH_BODY_MAX_BYTES,
@@ -24,8 +23,12 @@ from .admin_auth import (
     set_admin_cookie,
 )
 from .api_schemas import CaptchaSubmit, ConfigUpdate, CookieLogin
+from .bili import auth, ticket
+from .bili.client import BiliClient
 from .config import AppConfig, ensure_admin_token, load_config, save_config
 from .config_service import merge_sensitive_updates, public_config, validate_grab_config
+from .grab_models import GrabberStatus
+from .grab_preflight import preflight_grab_config
 from .grab_reporting import build_report
 from .grabber import Grabber
 
@@ -39,7 +42,11 @@ class AppState:
         self.config: AppConfig = load_config()
         ensure_admin_token(self.config)
         self.grabber: Grabber | None = None
+        self.starting = False
+        self.start_task: asyncio.Task[str | None] | None = None
+        self.stop_task: asyncio.Task[None] | None = None
         self.clients: set[WebSocket] = set()
+        self.client_send_locks: dict[WebSocket, asyncio.Lock] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
 
     def broadcast(self, event: dict[str, Any]) -> None:
@@ -49,11 +56,19 @@ class AppState:
             return
         for ws in list(self.clients):
             try:
-                future = asyncio.run_coroutine_threadsafe(ws.send_json(event), self.loop)
+                future = asyncio.run_coroutine_threadsafe(self._send_event(ws, event), self.loop)
             except Exception:  # noqa: BLE001
                 self.clients.discard(ws)
                 continue
             future.add_done_callback(lambda fut, sock=ws: self._cleanup_failed_send(sock, fut))
+
+    async def _send_event(self, ws: WebSocket, event: dict[str, Any]) -> None:
+        lock = self.client_send_locks.get(ws)
+        if lock is None:
+            return
+        async with lock:
+            if ws in self.clients:
+                await ws.send_json(event)
 
     def _cleanup_failed_send(self, ws: WebSocket, future: Future) -> None:
         try:
@@ -61,9 +76,34 @@ class AppState:
         except Exception:  # noqa: BLE001
             self.clients.discard(ws)
 
-    def new_grabber(self) -> Grabber:
-        self.grabber = Grabber(self.config, on_event=self.broadcast)
+    def new_grabber(self, config: AppConfig) -> Grabber:
+        self.grabber = Grabber(config, on_event=self.broadcast)
         return self.grabber
+
+    async def prepare_and_start(self, config: AppConfig) -> str | None:
+        error = await preflight_grab_config(config)
+        if error:
+            return error
+        await self.new_grabber(config).start()
+        return None
+
+    async def stop_grabber(self) -> None:
+        # 并发的停止请求共用一个清理任务；停止请求断开也不打断清理。
+        if self.stop_task is None or self.stop_task.done():
+            self.stop_task = asyncio.create_task(self._stop_grabber())
+        await asyncio.shield(self.stop_task)
+
+    async def _stop_grabber(self) -> None:
+        task = self.start_task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if self.start_task is task:
+            self.start_task = None
+            self.starting = False
+        if self.grabber:
+            await self.grabber.stop()
 
 
 state = AppState()
@@ -103,9 +143,13 @@ def _login_page_with_cleared_cookie() -> Response:
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     state.loop = asyncio.get_running_loop()
-    yield
-    if state.grabber and state.grabber.is_running():
-        await state.grabber.stop()
+    try:
+        yield
+    finally:
+        try:
+            await state.stop_grabber()
+        finally:
+            state.loop = None
 
 
 app = FastAPI(title="B 站会员购抢票工具", lifespan=lifespan)
@@ -237,6 +281,24 @@ async def update_config(body: ConfigUpdate) -> Any:
     return {"ok": True, "config": public_config(state.config)}
 
 
+@app.post("/api/notify/test")
+async def test_notify() -> Any:
+    """向已配置渠道发送一条测试消息，便于确认推送链路。"""
+
+    config = state.config.notify
+    if not (config.bark_url or config.serverchan_key or config.imessage_recipient):
+        return _error("尚未配置任何推送渠道", 400)
+    try:
+        await notify.send_all(
+            config,
+            "会员购抢票工具测试推送",
+            "如果你收到这条消息，说明推送配置可用。",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error(f"测试推送失败: {exc}", 502)
+    return {"ok": True}
+
+
 # ---- 演出 / 购票人 ----
 @app.get("/api/project")
 async def get_project(project_id: int = Query(ge=1)) -> Any:
@@ -300,20 +362,39 @@ async def get_buyers() -> JSONResponse:
 # ---- 抢票控制 ----
 @app.post("/api/grab/start")
 async def grab_start() -> Any:
-    if state.grabber and state.grabber.is_running():
+    if (
+        state.starting
+        or (state.stop_task is not None and not state.stop_task.done())
+        or (state.grabber and state.grabber.is_running())
+    ):
         return {"ok": False, "message": "已经在抢票中"}
-    error = validate_grab_config(state.config)
+    config = state.config.model_copy(deep=True)
+    error = validate_grab_config(config)
     if error:
         return _error(error, 400)
-    grabber = state.new_grabber()
-    await grabber.start()
+    state.starting = True
+    task = asyncio.create_task(state.prepare_and_start(config))
+    state.start_task = task
+    try:
+        error = await task
+        if error:
+            return _error(error, 400)
+    except asyncio.CancelledError:
+        # stop 取消子任务时给开始请求正常答复；请求自身被取消则继续传播。
+        request_task = asyncio.current_task()
+        if request_task is not None and request_task.cancelling():
+            raise
+        return {"ok": False, "message": "启动已取消"}
+    finally:
+        if state.start_task is task:
+            state.start_task = None
+            state.starting = False
     return {"ok": True}
 
 
 @app.post("/api/grab/stop")
 async def grab_stop() -> dict[str, Any]:
-    if state.grabber:
-        await state.grabber.stop()
+    await state.stop_grabber()
     return {"ok": True}
 
 
@@ -355,8 +436,14 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
     await websocket.accept()
-    state.clients.add(websocket)
+    lock = asyncio.Lock()
     try:
+        async with lock:
+            state.client_send_locks[websocket] = lock
+            state.clients.add(websocket)
+            status = state.grabber.status if state.grabber else GrabberStatus()
+            # 注册后仍持有发送锁，让初始快照先于其间产生的新事件到达。
+            await websocket.send_json({"type": "status", **status.to_dict()})
         while True:
             # 仅保持连接；客户端无需发送数据
             await websocket.receive_text()
@@ -364,6 +451,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         state.clients.discard(websocket)
+        state.client_send_locks.pop(websocket, None)
 
 
 # 静态资源（放在最后，避免覆盖 API 路由）

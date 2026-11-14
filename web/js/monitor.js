@@ -44,7 +44,7 @@ export function applyStatus(s) {
   if (hasQr) {
     $("payQrUrl").href = s.pay_qrcode_url;
   }
-  if (s.waiting_captcha) checkCaptcha();
+  checkCaptcha(!!s.waiting_captcha);
 }
 
 $("startBtn").addEventListener("click", async () => {

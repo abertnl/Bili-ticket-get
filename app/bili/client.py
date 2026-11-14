@@ -28,6 +28,13 @@ TRANSIENT_STATUS_CODES = frozenset({408, 412, 429, 500, 502, 503, 504})
 GEN_WEB_TICKET_URL = "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket"
 SHOW_BASE_URL = "https://show.bilibili.com/"
 
+# Date 头只有秒级精度：单次采样会有约 ±500ms 的量化误差。
+# 连续多次采样可以缩小偏移区间；样本相位覆盖不足时宁可放弃校正。
+TIME_SYNC_SAMPLES = 5
+TIME_SYNC_SAMPLE_INTERVAL = 0.12
+TIME_SYNC_REQUEST_TIMEOUT = 2.0
+TIME_SYNC_MAX_UNCERTAINTY_MS = 750
+
 
 class JsonResponseError(ValueError):
     """响应无法解析为 JSON。"""
@@ -184,27 +191,51 @@ class BiliClient:
         assert last_exc is not None
         raise last_exc
 
-    async def sync_server_time(self, url: str = SHOW_BASE_URL) -> int:
-        """用服务端 Date 头估算本机时钟偏移，失败时返回 0 毫秒。"""
+    async def sync_server_time(self, url: str = SHOW_BASE_URL) -> int | None:
+        """用服务端 Date 头估算本机时钟偏移，失败或置信度不足时返回 None。
 
-        started = time.time()
-        try:
-            resp = await self.head(url)
-        except httpx.HTTPError:
-            return 0
-        ended = time.time()
-        date_header = resp.headers.get("date", "")
-        if not date_header:
-            return 0
-        try:
-            parsed = parsedate_to_datetime(date_header)
-        except (TypeError, ValueError, AttributeError, OverflowError):
-            return 0
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        server_time = parsed.timestamp()
-        local_midpoint = (started + ended) / 2.0
-        return int(round((server_time - local_midpoint) * 1000))
+        Date 头只精确到秒。对每次采样，服务端真实时间落在
+        ``[date, date + 1)`` 与本机请求区间 ``[started, ended]`` 的交集内，
+        因此时钟偏移的可行区间是 ``[date - ended, date + 1 - started]``。
+        多次采样的区间取交集后取中点；交集过宽说明采样相位没有覆盖整秒，
+        此时不做校正，避免把本来准确的本地时钟带偏。
+        """
+
+        intervals: list[tuple[float, float]] = []
+        for index in range(TIME_SYNC_SAMPLES):
+            started = time.time()
+            try:
+                resp = await asyncio.wait_for(
+                    self.head(url),
+                    timeout=min(self.timeout, TIME_SYNC_REQUEST_TIMEOUT),
+                )
+            except (httpx.HTTPError, asyncio.TimeoutError):
+                pass
+            else:
+                ended = time.time()
+                date_header = resp.headers.get("date", "")
+                if date_header:
+                    try:
+                        parsed = parsedate_to_datetime(date_header)
+                    except (TypeError, ValueError, AttributeError, OverflowError):
+                        parsed = None
+                    if parsed is not None:
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        server_time = parsed.timestamp()
+                        intervals.append((server_time - ended, server_time + 1.0 - started))
+            if index < TIME_SYNC_SAMPLES - 1:
+                await asyncio.sleep(TIME_SYNC_SAMPLE_INTERVAL)
+
+        if not intervals:
+            return None
+        lower = max(item[0] for item in intervals)
+        upper = min(item[1] for item in intervals)
+        if lower > upper:
+            return None
+        if (upper - lower) * 1000 > TIME_SYNC_MAX_UNCERTAINTY_MS:
+            return None
+        return int(round(((lower + upper) / 2.0) * 1000))
 
     async def prewarm_connection(self, url: str = SHOW_BASE_URL) -> bool:
         """预热 show.bilibili.com 连接；失败只影响返回值，不抛出。"""

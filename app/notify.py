@@ -27,7 +27,16 @@ async def _send_bark(base_url: str, title: str, body: str) -> None:
 
     url = f"{base_url.rstrip('/')}/{quote(title)}/{quote(body)}"
     async with httpx.AsyncClient(timeout=10.0) as client:
-        await client.get(url)
+        resp = await client.get(url)
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError:
+        # 自建 Bark 兼容服务可能返回纯文本；HTTP 2xx 即视为成功。
+        return
+    if isinstance(data, dict) and data.get("code") is not None:
+        if int(data["code"]) != 200:
+            raise RuntimeError(f"Bark 返回错误: {data.get('message') or data['code']}")
 
 
 async def _send_serverchan(key: str, title: str, body: str) -> None:
@@ -35,7 +44,15 @@ async def _send_serverchan(key: str, title: str, body: str) -> None:
 
     url = f"https://sctapi.ftqq.com/{key}.send"
     async with httpx.AsyncClient(timeout=10.0) as client:
-        await client.post(url, data={"title": title, "desp": body})
+        resp = await client.post(url, data={"title": title, "desp": body})
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError("Server酱返回了无法解析的响应") from exc
+    if not isinstance(data, dict) or data.get("code") != 0:
+        message = data.get("message", "") if isinstance(data, dict) else ""
+        raise RuntimeError(f"Server酱返回错误: {message or '未知错误'}")
 
 
 async def _send_imessage(recipient: str, title: str, body: str) -> None:

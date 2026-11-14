@@ -8,7 +8,7 @@ requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.34.0",
-    "httpx>=0.28.0",
+    "httpx[http2]>=0.28.0",
     "qrcode>=8.0",
     "pillow>=11.0.0",
     "pydantic>=2.10.0",

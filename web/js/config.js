@@ -62,6 +62,20 @@ $("saveConfigBtn").addEventListener("click", async () => {
   setTimeout(() => ($("saveHint").textContent = ""), 2000);
 });
 
+$("testNotifyBtn").addEventListener("click", async () => {
+  const hint = $("notifyHint");
+  try {
+    const saved = await postJSON("/api/config", collectConfig());
+    if (saved.ok === false) throw new Error(saved.message || "保存配置失败");
+    const r = await postJSON("/api/notify/test", {});
+    if (r.ok === false) throw new Error(r.message || "测试推送失败");
+    hint.textContent = "测试推送已发送";
+  } catch (e) {
+    hint.textContent = e.message || "测试推送失败";
+  }
+  setTimeout(() => (hint.textContent = ""), 3000);
+});
+
 export async function loadConfig() {
   const c = await api("/api/config");
   if (c.project_id) $("projectInput").value = c.project_id;

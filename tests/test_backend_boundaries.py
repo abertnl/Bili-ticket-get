@@ -137,6 +137,7 @@ class GrabberLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.grabber.report()["phase"], "finished")
         rows = [json.loads(line) for line in Path(self.grabber.status.telemetry_path).read_text().splitlines()]
         self.assertEqual(rows[-1]["event"], "run_finish")
+        self.notify.assert_not_awaited()
 
     async def test_next_run_resets_counters_backoff_and_prepare_token(self) -> None:
         self.config.max_attempts = 2
