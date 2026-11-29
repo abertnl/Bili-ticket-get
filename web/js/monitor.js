@@ -2,12 +2,16 @@ import { postJSON } from "./api.js";
 import { checkCaptcha } from "./captcha.js";
 import { collectConfig } from "./config.js";
 import { $ } from "./dom.js";
+import { renderOrderResults, successfulTargetCount } from "./orders.js";
 
 export function applyStatus(s) {
   $("statAttempts").textContent = s.attempts ?? 0;
   $("statMonitorChecks").textContent = s.monitor_checks ?? 0;
   $("statCode").textContent = s.last_code ?? "-";
-  $("statState").textContent = s.success ? "成功" : s.running ? "抢票中" : (s.finished_reason || "空闲");
+  const successCount = successfulTargetCount(s);
+  $("statState").textContent = s.running
+    ? (successCount ? `已成功 ${successCount} 个 · 继续监控` : "抢票中")
+    : (successCount ? (s.orders?.length ? `已结束 · 成功 ${successCount} 个` : "成功") : (s.finished_reason || "空闲"));
   $("statLastAttemptMs").textContent = `${s.last_attempt_ms ?? 0}ms`;
   $("statAvgAttemptMs").textContent = `${s.avg_attempt_ms ?? 0}ms`;
   $("statNetworkErrors").textContent = s.network_errors ?? 0;
@@ -19,6 +23,9 @@ export function applyStatus(s) {
   $("statTargetSku").textContent = s.target_sku_desc
     ? `${s.target_sku_desc}(${s.target_sku_id || "-"})`
     : "-";
+  $("statTargetProject").textContent = s.target_project_id
+    ? `${s.target_project_id} / ${s.target_screen_id || "-"}`
+    : "-";
   $("statMonitorTargets").textContent = s.monitor_target_count ?? 0;
   $("statPhase").textContent = s.phase || "idle";
   $("statTimeOffset").textContent = `${s.time_offset_ms ?? 0}ms`;
@@ -29,21 +36,11 @@ export function applyStatus(s) {
   $("retryInfo").textContent = s.running && s.retry_reason
     ? `下次重试：${s.retry_reason} · 等待 ${s.retry_delay_ms ?? 0}ms`
     : "";
-  const detail = [s.last_message, s.last_stock_status].filter(Boolean).join(" · ");
+  const detail = [!s.running && s.finished_reason, s.last_message, s.last_stock_status].filter(Boolean).join(" · ");
   $("lastMsg").textContent = detail;
-  $("statState").classList.toggle("success", !!s.success);
-  $("lastMsg").classList.toggle("success", !!s.success);
-  const hasPayment = !!s.payment_url;
-  $("paymentBox").classList.toggle("hidden", !hasPayment);
-  $("orderIdText").textContent = s.order_id ? `订单 ${s.order_id}` : "";
-  if (hasPayment) {
-    $("paymentUrl").href = s.payment_url;
-  }
-  const hasQr = !!s.pay_qrcode_url;
-  $("payQrUrl").classList.toggle("hidden", !hasQr);
-  if (hasQr) {
-    $("payQrUrl").href = s.pay_qrcode_url;
-  }
+  $("statState").classList.toggle("success", successCount > 0);
+  $("lastMsg").classList.toggle("success", successCount > 0);
+  renderOrderResults(s);
   checkCaptcha(!!s.waiting_captcha);
 }
 

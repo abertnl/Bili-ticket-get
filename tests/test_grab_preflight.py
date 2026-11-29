@@ -111,6 +111,24 @@ class GrabPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("检查失败", error or "")
         client.aclose.assert_awaited_once()
 
+    async def test_multi_target_preflight_allows_primary_to_expire(self) -> None:
+        config = make_config()
+        config.return_monitor_enabled = True
+        config.return_monitor_continue_after_success = True
+        project = make_project()
+        project.screens.clear()
+        with (
+            patch("app.grab_preflight.auth.get_nav_info", new=AsyncMock(return_value={"is_login": True})),
+            patch("app.grab_preflight.BiliClient", return_value=AsyncMock()),
+            patch("app.grab_preflight.ticket.get_project", new=AsyncMock(return_value=project)),
+            patch("app.grab_preflight.ticket.get_buyers", new=AsyncMock(
+                return_value=[ticket.Buyer(1, "Alice", "13800000000", "id")],
+            )),
+        ):
+            self.assertIsNone(await preflight_grab_config(config))
+            config.return_monitor_continue_after_success = False
+            self.assertIn("未匹配", await preflight_grab_config(config))
+
 
 if __name__ == "__main__":
     unittest.main()

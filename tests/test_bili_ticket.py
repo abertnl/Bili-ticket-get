@@ -151,6 +151,47 @@ class TicketPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["requestSource"], "neul-next")
         self.assertEqual(body["orderCreateUrl"], ticket.CREATE_URL)
 
+    async def test_non_json_429_keeps_gaia_voucher_and_redacted_diagnostics(self) -> None:
+        class FakeTicketClient:
+            csrf = "csrf-token"
+
+            def __init__(self) -> None:
+                self.post = AsyncMock(
+                    return_value=_FakeResponse(
+                        429,
+                        raise_json=True,
+                        headers={
+                            "x-bili-gaia-vvoucher": "voucher-1",
+                            "retry-after": "5",
+                            "x-bili-trace-id": "trace-1",
+                            "bili-status-code": "-429",
+                        },
+                        text="<html><body><h1>429 Too Many</h1>SESSDATA=abc123&csrf=xyz</body></html>",
+                    )
+                )
+
+        buyers = [ticket.Buyer(buyer_id=1, name="Alice", tel="155", id_card="id")]
+        result = await ticket.create_order(
+            FakeTicketClient(), 100, 200, 300, 1, "token", buyers, 8800,  # type: ignore[arg-type]
+        )
+
+        self.assertEqual(result.code, 429)
+        self.assertEqual(result.v_voucher, "voucher-1")
+        self.assertEqual(result.http_status, 429)
+        self.assertEqual(result.retry_after, "5")
+        self.assertEqual(result.trace_id, "trace-1")
+        self.assertEqual(result.bili_status_code, "-429")
+        self.assertIn("429 Too Many", result.error_preview)
+        self.assertNotIn("<", result.error_preview)
+        self.assertNotIn("abc123", result.error_preview)
+        self.assertNotIn("xyz", result.error_preview)
+
+    def test_project_payload_reads_hot_project_flag(self) -> None:
+        payload = {"id": 100, "name": "show", "hotProject": True, "screen_list": []}
+
+        self.assertTrue(ticket._project_from_payload(100, payload).hot_project)
+        self.assertFalse(ticket._project_from_payload(100, {"id": 100, "name": "show"}).hot_project)
+
     async def test_create_order_transmits_contact_fields(self) -> None:
         class FakeTicketClient:
             csrf = "csrf-token"

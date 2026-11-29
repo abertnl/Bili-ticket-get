@@ -1,5 +1,7 @@
 """限速退避与 prepare token 复用回归测试。"""
 
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.bili import ticket
@@ -159,6 +161,38 @@ class GrabberPacingTests(GrabberTestCase):
         pacing.on_rate_limit()
         self.assertAlmostEqual(pacing.dynamic_interval, 0.5)
         self.assertAlmostEqual(pacing.retry_delay(), 0.5)
+
+    def test_rate_limit_streak_decays_only_after_cooldown_goes_quiet(self) -> None:
+        config = self.make_config()
+        config.interval_ms = 500
+        status = GrabberStatus()
+        now = [1000.0]
+        fake_time = SimpleNamespace(monotonic=lambda: now[0], perf_counter=time.perf_counter)
+
+        with patch("app.grab_pacing.time", fake_time):
+            pacing = PacingController(config, status)
+            for _ in range(4):
+                delay = pacing.rate_limit_retry_delay()
+                now[0] += delay + 0.1
+            # 连续冷却链路中（每次等待刚结束就再限流）仍逐级升级。
+            self.assertEqual(status.consecutive_rate_limits, 4)
+            self.assertEqual(delay, 16.0)
+
+            now[0] += 10
+            pacing.decay_if_idle()
+            self.assertEqual(status.consecutive_rate_limits, 4)
+
+            now[0] += 15
+            pacing.decay_if_idle()
+            pacing.decay_if_idle()
+            self.assertEqual(status.consecutive_rate_limits, 3)
+
+            now[0] += 40
+            pacing.decay_if_idle()
+            self.assertEqual(status.consecutive_rate_limits, 0)
+            self.assertAlmostEqual(pacing.dynamic_interval, 0.5)
+            self.assertEqual(status.dynamic_interval_ms, 500)
+            self.assertEqual(pacing.rate_limit_retry_delay(), config.rate_limit_backoff_ms / 1000.0)
 
     async def test_prepare_token_reused_on_congestion(self) -> None:
         config = self.make_config()

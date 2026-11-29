@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.bili import ticket
 from app.grab_order import OrderExecutor, has_pending_order
-from app.grabber import AttemptOutcome, Grabber
+from app.grabber import AttemptOutcome, Grabber, GrabPhase
 from tests.helpers import FakeBiliClient, GrabberTestCase, make_context, ok_prepare
 
 
@@ -109,6 +109,62 @@ class GrabberOrderTests(GrabberTestCase):
         self.assertIs(result.outcome, AttemptOutcome.RETRY)
         self.assertEqual(result.retry_delay, 0.1)
         self.assertEqual(ctx.status.retry_delay_ms, 100)
+
+    async def test_prepare_rate_limit_with_gaia_voucher_uses_risk_flow(self) -> None:
+        ctx = make_context(self.make_config())
+        handle_risk = AsyncMock(return_value=True)
+        executor = OrderExecutor(ctx, handle_risk)
+
+        result = await executor.handle_prepare_failure(
+            ticket.PrepareResult(code=429, message="HTTP 429", v_voucher="voucher-1"),
+            attempt=1,
+            extra_params={},
+        )
+
+        handle_risk.assert_awaited_once_with("voucher-1", {})
+        self.assertEqual(result.retry_reason, "风控验证通过")
+        self.assertEqual(ctx.status.rate_limit_count, 0)
+
+    async def test_rate_limit_honors_bounded_retry_after(self) -> None:
+        ctx = make_context(self.make_config())
+        executor = OrderExecutor(ctx, AsyncMock(return_value=False))
+
+        delays = []
+        for retry_after in ("5", "999", "bogus"):
+            result = await executor.handle_prepare_failure(
+                ticket.PrepareResult(code=429, message="HTTP 429", retry_after=retry_after),
+                attempt=1,
+                extra_params={},
+            )
+            delays.append(result.retry_delay)
+
+        self.assertEqual(delays[0], 5.0)
+        self.assertEqual(delays[1], 60.0)
+        # 第 3 次连续限流进入 8s 冷却；无效 Retry-After 不影响原有退避。
+        self.assertEqual(delays[2], ctx.config.rate_limit_cooldown_ms / 1000.0)
+
+    async def test_not_open_code_fast_retries_only_during_start_burst(self) -> None:
+        ctx = make_context(self.make_config())
+        executor = OrderExecutor(ctx, AsyncMock(return_value=False))
+        ctx.status.phase = GrabPhase.START_BURST
+        not_open = ticket.PrepareResult(code=80110765, message="暂未开放")
+
+        fast = [
+            await executor.handle_prepare_failure(not_open, attempt=i, extra_params={})
+            for i in range(1, 9)
+        ]
+        fallback = await executor.handle_prepare_failure(not_open, attempt=9, extra_params={})
+
+        self.assertTrue(all(r.retry_delay == 0.1 and r.retry_reason == "未到开售时刻，快速重试" for r in fast))
+        self.assertNotEqual(fallback.retry_reason, "未到开售时刻，快速重试")
+        self.assertEqual(ctx.status.congestion_count, 1)
+
+        ctx = make_context(self.make_config())
+        ctx.status.phase = GrabPhase.RETURN_BURST
+        result = await OrderExecutor(ctx, AsyncMock()).handle_prepare_failure(
+            not_open, attempt=1, extra_params={},
+        )
+        self.assertNotEqual(result.retry_reason, "未到开售时刻，快速重试")
 
     async def test_create_order_exception_retries_until_max_attempts(self) -> None:
         events: list[dict] = []

@@ -66,17 +66,17 @@ for (const reconnect of [false, true]) {
       success: true,
       attempts: 3,
       order_id: "saved-order",
-      payment_url: "https://example.invalid/pay",
-      pay_qrcode_url: "https://example.invalid/qr",
+      payment_url: "https://show.bilibili.com/pay",
+      pay_qrcode_url: "https://pay.bilibili.com/qr",
       waiting_captcha: false,
     });
 
     assert.equal(page.element("statState").textContent, "成功");
     assert.equal(page.element("orderIdText").textContent, "订单 saved-order");
     assert.equal(page.element("paymentBox").classList.contains("hidden"), false);
-    assert.equal(page.element("paymentUrl").href, "https://example.invalid/pay");
+    assert.equal(page.element("paymentUrl").href, "https://show.bilibili.com/pay");
     assert.equal(page.element("payQrUrl").classList.contains("hidden"), false);
-    assert.equal(page.element("payQrUrl").href, "https://example.invalid/qr");
+    assert.equal(page.element("payQrUrl").href, "https://pay.bilibili.com/qr");
   });
 }
 

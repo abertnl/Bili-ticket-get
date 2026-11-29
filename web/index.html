@@ -73,6 +73,45 @@
         </div>
       </div>
 
+      <div class="card target-card">
+        <div class="section-heading">
+          <h2>跨演出与场次监控</h2>
+          <span id="extraTargetCount" class="count-label">0 个额外目标</span>
+        </div>
+        <p class="hint">把其他演出、场次或票档加入同一轮监控。下方选择不会改变首发目标。</p>
+        <div class="row">
+          <label for="extraProjectInput">添加其他演出</label>
+          <div class="inline">
+            <input id="extraProjectInput" placeholder="粘贴演出链接或填写 ID" />
+            <button type="button" class="btn ghost" id="loadExtraProjectBtn">加载</button>
+          </div>
+        </div>
+        <div id="extraProjectInfo" class="project-info" aria-live="polite"></div>
+        <div class="target-picker">
+          <div class="row">
+            <label for="extraScreenSelect">场次</label>
+            <select id="extraScreenSelect" disabled><option value="">请先加载演出</option></select>
+          </div>
+          <div class="row">
+            <label for="extraSkuSelect">票档</label>
+            <select id="extraSkuSelect" disabled><option value="">请先选择场次</option></select>
+          </div>
+          <button type="button" class="btn" id="addExtraTargetBtn" disabled>添加目标</button>
+        </div>
+        <p id="extraTargetHint" class="field-hint" aria-live="polite"></p>
+        <ul id="extraTargetList" class="target-list" aria-label="额外监控目标">
+          <li class="target-empty">尚未添加。可添加其他演出、场次或票档，与首发目标一起监控。</li>
+        </ul>
+        <div class="return-policy">
+          <label class="check-row" for="returnMonitorContinueAfterSuccess">
+            <input type="checkbox" id="returnMonitorContinueAfterSuccess" />
+            <span>某个目标下单成功后，继续监控其他目标</span>
+          </label>
+          <p class="field-hint">每个目标独立下单，共用当前账号、购票人和购买数量。成功的目标不再重复下单；关闭后，任一目标成功即结束。</p>
+          <p class="field-hint">首发目标和同场候选始终保留；重复目标只执行一次。添加后请设置回流监控截止时间。</p>
+        </div>
+      </div>
+
       <div class="card">
         <h2>购票人</h2>
         <button class="btn ghost" id="loadBuyersBtn">加载购票人</button>
@@ -132,6 +171,13 @@
           </div>
           <div class="row"><label>监控间隔(ms)</label><input type="number" id="monitorIntervalInput" min="1000" value="5000" /></div>
           <div class="row">
+            <label class="check-row">
+              <input type="checkbox" id="adaptiveMonitorEnabled" />
+              自适应监控间隔
+            </label>
+            <p class="field-hint">开售后 30 分钟内或最近 5 分钟发现过回流时按 2–3 秒检查，其余时段放慢到 15–30 秒。</p>
+          </div>
+          <div class="row">
             <label>库存不足连冲次数</label>
             <input type="number" id="soldOutBurstInput" min="1" value="6" />
             <p class="field-hint">
@@ -168,6 +214,14 @@
 
     <!-- 监控 -->
     <section class="panel" id="tab-monitor">
+      <section id="ordersPanel" class="card hidden" aria-labelledby="ordersHeading">
+        <div class="section-heading">
+          <h2 id="ordersHeading">已生成订单</h2>
+          <span id="ordersCount" class="count-label">0 笔订单</span>
+        </div>
+        <p class="hint">请逐笔确认并及时支付。付款入口会保留，其他目标可继续监控。</p>
+        <ul id="ordersList" class="order-list" aria-label="全部已生成订单"></ul>
+      </section>
       <div class="card">
         <div class="monitor-head">
           <div class="stats">
@@ -184,6 +238,7 @@
             <div class="stat"><span class="num" id="statDynamicInterval">0ms</span><span class="lbl">当前间隔</span></div>
             <div class="stat"><span class="num" id="statEffectiveOrders">0</span><span class="lbl">有效下单</span></div>
             <div class="stat stat-wide"><span class="num path" id="statTargetSku">-</span><span class="lbl">当前票档</span></div>
+            <div class="stat"><span class="num path" id="statTargetProject">-</span><span class="lbl">当前演出 / 场次</span></div>
             <div class="stat"><span class="num" id="statMonitorTargets">0</span><span class="lbl">候选票档</span></div>
             <div class="stat"><span class="num" id="statPhase">idle</span><span class="lbl">策略阶段</span></div>
             <div class="stat"><span class="num" id="statTimeOffset">0ms</span><span class="lbl">时间偏移</span></div>
@@ -204,6 +259,12 @@
           <a id="payQrUrl" class="btn ghost hidden" href="#" target="_blank" rel="noreferrer">打开二维码</a>
         </div>
       </div>
+
+      <section id="targetResultsPanel" class="card hidden" aria-labelledby="targetResultsHeading">
+        <h2 id="targetResultsHeading">目标处理结果</h2>
+        <p class="hint">已完成或已停止的目标会从后续尝试中移除。</p>
+        <ul id="targetResultsList" class="target-results" aria-label="目标处理结果"></ul>
+      </section>
 
       <div class="card">
         <h2>实时日志</h2>

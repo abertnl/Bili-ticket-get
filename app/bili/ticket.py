@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +20,15 @@ CREATE_URL = f"{BASE}/api/ticket/order/createV2"
 ORDER_INFO_URL = f"{BASE}/api/ticket/order/info"
 PAY_PARAM_URL = f"{BASE}/api/ticket/order/getPayParam"
 ORDER_DETAIL_URL = f"{BASE}/platform/orderDetail.html"
+
+GAIA_VOUCHER_HEADER = "x-bili-gaia-vvoucher"
+_ERROR_PREVIEW_CHARS = 160
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_WHITESPACE_RE = re.compile(r"\s+")
+_SENSITIVE_PAIR_RE = re.compile(
+    r"(?i)\b(sessdata|bili_jct|csrf|access_key|token|ptoken|ctoken|gaia_vtoken|v_voucher)"
+    r"(\s*[=:]\s*\"?)([^&\s\"'<>;,]+)"
+)
 
 
 @dataclass
@@ -49,6 +59,7 @@ class Project:
     name: str
     screens: list[Screen] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    hot_project: bool = False
 
 
 @dataclass
@@ -71,6 +82,12 @@ class PrepareResult:
     ptoken: str = ""
     v_voucher: str = ""           # 触发风控时的凭据
     raw: dict[str, Any] = field(default_factory=dict)
+    # 网关诊断：区分业务 JSON 拒绝与边缘层 412/429，不参与业务判断。
+    http_status: int = 0
+    retry_after: str = ""
+    trace_id: str = ""
+    bili_status_code: str = ""
+    error_preview: str = ""       # 仅非 JSON 响应，已脱敏、单行、截断
 
 
 @dataclass
@@ -84,6 +101,42 @@ class CreateResult:
     pay_money: int = 0
     v_voucher: str = ""           # 触发风控时的凭据
     raw: dict[str, Any] = field(default_factory=dict)
+    http_status: int = 0
+    retry_after: str = ""
+    trace_id: str = ""
+    bili_status_code: str = ""
+    error_preview: str = ""
+
+
+def sanitize_error_preview(text: str, limit: int = _ERROR_PREVIEW_CHARS) -> str:
+    """把网关错误页压成单行摘要，并遮盖疑似凭据。"""
+
+    text = _HTML_TAG_RE.sub(" ", text or "")
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    text = _SENSITIVE_PAIR_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    return text[:limit]
+
+
+def _response_diagnostics(resp: Any, *, include_preview: bool) -> dict[str, Any]:
+    headers = getattr(resp, "headers", None) or {}
+    diagnostics: dict[str, Any] = {
+        "http_status": _int_or_zero(getattr(resp, "status_code", 0)),
+        "retry_after": str(headers.get("retry-after", "") or "").strip()[:32],
+        "trace_id": str(headers.get("x-bili-trace-id", "") or "").strip()[:64],
+        "bili_status_code": str(headers.get("bili-status-code", "") or "").strip()[:16],
+    }
+    if include_preview:
+        try:
+            body = resp.text
+        except Exception:  # noqa: BLE001 解码失败时只丢摘要
+            body = ""
+        diagnostics["error_preview"] = sanitize_error_preview(body if isinstance(body, str) else "")
+    return diagnostics
+
+
+def _gaia_voucher(resp: Any) -> str:
+    headers = getattr(resp, "headers", None) or {}
+    return str(headers.get(GAIA_VOUCHER_HEADER, "") or "")
 
 
 def build_buyer_info(buyers: list[Buyer]) -> list[dict[str, Any]]:
@@ -193,6 +246,7 @@ def _project_from_payload(project_id: int, data: dict[str, Any]) -> Project:
         name=str(data.get("name", "") or data.get("projectName", "")),
         screens=screens,
         raw=data,
+        hot_project=bool(data.get("hotProject") or data.get("hot_project")),
     )
 
 
@@ -328,7 +382,14 @@ async def prepare_order(
     try:
         data = resp.json()
     except ValueError:
-        return PrepareResult(code=resp.status_code, message=f"HTTP {resp.status_code}", raw={})
+        # 网关/WAF 拒绝时没有业务 JSON，风控凭据只可能在响应头里。
+        return PrepareResult(
+            code=resp.status_code,
+            message=f"HTTP {resp.status_code}",
+            v_voucher=_gaia_voucher(resp),
+            raw={},
+            **_response_diagnostics(resp, include_preview=True),
+        )
 
     inner = _dict_data(data)
     return PrepareResult(
@@ -336,8 +397,9 @@ async def prepare_order(
         message=data.get("msg") or data.get("message", ""),
         token=inner.get("token", ""),
         ptoken=inner.get("ptoken", ""),
-        v_voucher=inner.get("v_voucher", "") or resp.headers.get("x-bili-gaia-vvoucher", ""),
+        v_voucher=inner.get("v_voucher", "") or _gaia_voucher(resp),
         raw=data,
+        **_response_diagnostics(resp, include_preview=False),
     )
 
 
@@ -399,8 +461,14 @@ async def create_order(
     try:
         data = resp.json()
     except ValueError:
-        # 例如 429 直接返回非 JSON
-        return CreateResult(code=resp.status_code, message=f"HTTP {resp.status_code}", raw={})
+        # 例如 429 直接返回非 JSON；风控凭据只可能在响应头里。
+        return CreateResult(
+            code=resp.status_code,
+            message=f"HTTP {resp.status_code}",
+            v_voucher=_gaia_voucher(resp),
+            raw={},
+            **_response_diagnostics(resp, include_preview=True),
+        )
 
     inner = _dict_data(data)
     return CreateResult(
@@ -409,8 +477,9 @@ async def create_order(
         order_id=str(inner.get("orderId", "") or inner.get("order_id", "")),
         pay_token=inner.get("token", ""),
         pay_money=_int_or_zero(inner.get("pay_money") or inner.get("payMoney") or data.get("pay_money")),
-        v_voucher=inner.get("v_voucher", "") or resp.headers.get("x-bili-gaia-vvoucher", ""),
+        v_voucher=inner.get("v_voucher", "") or _gaia_voucher(resp),
         raw=data,
+        **_response_diagnostics(resp, include_preview=False),
     )
 
 

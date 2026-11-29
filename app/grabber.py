@@ -39,6 +39,8 @@ TELEMETRY_DIR = Path("runtime/grab-runs")
 
 # 时间同步最多会发 5 次、每次 2s 超时；剩余时间不足时跳过，避免耽误开抢。
 MIN_SECONDS_FOR_TIME_SYNC = 12.0
+# 启动时已晚于开抢点超过该秒数，且首发票档显示无票时，跳过首发冲刺直接监控回流。
+_LATE_START_SKIP_SECONDS = 5.0
 
 
 class Grabber:
@@ -77,9 +79,29 @@ class Grabber:
     def _set_phase(self, phase: GrabPhase) -> None:
         self.status.phase = self.strategy.set_phase(phase)
 
-    def _start_burst(self, phase: GrabPhase) -> None:
-        self.strategy.start_burst(phase, self.config.sold_out_burst_attempts)
+    def _start_burst(self, phase: GrabPhase, target: TicketTarget | None = None) -> None:
+        self._pacing.decay_if_idle()
+        self.strategy.start_burst(
+            phase, self.config.sold_out_burst_attempts,
+            bound_prepare_attempts=self._ctx.multi_target_mode,
+        )
         self.status.phase = phase
+        if target is not None:
+            self._ctx.set_active_target(target)
+        self._recorder.record(
+            self.status,
+            "burst_start",
+            attempt=self.status.attempts,
+            outcome=phase.value,
+            diagnostics=self._start_delta_diagnostics(),
+        )
+
+    def _start_delta_diagnostics(self) -> dict[str, Any]:
+        """相对开抢时刻的毫秒偏移（负数表示提前），便于复盘对齐开售边界。"""
+
+        if self._start_target is None:
+            return {}
+        return {"delta_from_start_ms": int(round(-self._clock.remaining_seconds(self._start_target) * 1000))}
 
     def report(self) -> dict[str, Any]:
         return self._recorder.report(self.status)
@@ -155,7 +177,19 @@ class Grabber:
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"获取演出信息失败: {exc}") from exc
         self._ctx.last_project = project
-        target = grab_targets.find_target(self.config, project, self.config.sku_id, 0)
+        try:
+            target = grab_targets.find_target(self.config, project, self.config.sku_id, 0)
+            if target.price <= 0:
+                raise RuntimeError("票价无效，请重新加载演出并选择票档")
+        except RuntimeError as exc:
+            if not self._ctx.multi_target_mode:
+                raise
+            target = TicketTarget(
+                self.config.screen_id, self.config.sku_id, f"票档 {self.config.sku_id}", 0,
+                project_id=self.config.project_id, project_name=project.name,
+            )
+            self._ctx.fail_target(target, str(exc))
+            self._emit(f"首发目标不可用：{exc}，将继续其余目标", "warn")
         self._primary_target = target
         return target.price
 
@@ -172,7 +206,7 @@ class Grabber:
                 buyers, pay_money = await asyncio.gather(
                     self._resolve_buyers(), self._resolve_price()
                 )
-                if pay_money <= 0:
+                if pay_money <= 0 and not self._primary_target_failed():
                     raise RuntimeError("票价无效，请重新加载演出并选择票档")
                 return buyers, pay_money
             except Exception as exc:  # noqa: BLE001
@@ -182,26 +216,53 @@ class Grabber:
                 await asyncio.sleep(min(1.0 * attempt, 3.0))
         raise RuntimeError("预热数据获取失败")  # 理论不可达，满足类型检查
 
+    def _primary_target_failed(self) -> bool:
+        key = (self.config.project_id, self.config.screen_id, self.config.sku_id)
+        return self._ctx.multi_target_mode and any(
+            (item.get("project_id"), item.get("screen_id"), item.get("sku_id")) == key
+            and item.get("status") == "failed"
+            for item in self.status.target_results
+        )
+
     def _clear_retry_status(self) -> None:
         self._ctx.clear_retry_status()
 
-    async def _sleep_before_retry(self, result: AttemptResult) -> None:
-        if result.retry_delay <= 0:
+    def _remaining_delay(self, delay: float, deadline: datetime | None) -> float:
+        if deadline is not None:
+            return max(0.0, min(delay, self._clock.remaining_seconds(deadline)))
+        return max(0.0, delay)
+
+    async def _sleep_before_retry(self, result: AttemptResult, deadline: datetime | None = None) -> None:
+        delay = self._remaining_delay(result.retry_delay, deadline)
+        if delay <= 0:
             return
-        delay_ms = self.status.retry_delay_ms
+        if result.kind is ResultKind.RISK:
+            if result.retry_reason == "风控处理失败":
+                self._set_phase(GrabPhase.RATE_LIMIT_COOLDOWN)
+            elif self.strategy.burst is not None:
+                self._set_phase(self.strategy.burst.phase)
+        delay_ms = int(round(delay * 1000))
+        self.status.retry_delay_ms = delay_ms
         await self._ctx.sleep_with_telemetry(
-            result.retry_delay,
+            delay,
             delay_ms,
             result.retry_reason,
             f"等待 {delay_ms}ms 后重试（{result.retry_reason}）",
+            attempt=self.status.attempts,
+            code=result.code,
             retry_delay_ms=delay_ms,
             retry_reason=result.retry_reason,
         )
 
-    async def _sleep_continue_burst(self) -> None:
+    async def _sleep_continue_burst(
+        self,
+        deadline: datetime | None = None,
+        *,
+        code: int | None = None,
+    ) -> None:
         """库存不足但尚未达到回监控的冲刺轮数时，给一个自适应间隔再继续冲刺。"""
 
-        delay = self._pacing.retry_delay()
+        delay = self._remaining_delay(self._pacing.retry_delay(), deadline)
         if delay <= 0:
             return
         delay_ms = int(round(delay * 1000))
@@ -210,7 +271,8 @@ class Grabber:
             delay_ms,
             "库存不足继续冲刺",
             f"库存不足，继续冲刺（{delay_ms}ms 后重试）",
-            emit_status=False,
+            attempt=self.status.attempts,
+            code=code,
         )
 
     def _record_burst_finish(self, decision: BurstDecision) -> None:
@@ -234,20 +296,16 @@ class Grabber:
             "info",
         )
 
-    def _burst_pause_seconds(self, decision: BurstDecision, result: AttemptResult) -> float:
-        pause = self.config.monitor_interval_ms / 1000.0
-        if decision.reason == "rate_limit_wall":
-            pause = max(pause, result.retry_delay)
-        return pause
+    def _burst_pause_seconds(self, result: AttemptResult, *, return_burst: bool) -> float:
+        # 单轮额度耗尽不应缩短此次响应要求的限流/网络/风控退避。
+        # 回流冲刺期间已消耗的监控间隔由监控调度器扣除，不从这里重新计时。
+        interval = self._pacing.retry_delay() if return_burst else self.config.monitor_interval_ms / 1000.0
+        return max(interval, result.retry_delay)
 
     async def _sleep_between_bursts(self, delay: float, deadline: datetime | None) -> None:
+        delay = self._remaining_delay(delay, deadline)
         if delay <= 0:
             return
-        if deadline is not None:
-            remaining = self._clock.remaining_seconds(deadline)
-            if remaining <= 0:
-                return
-            delay = min(delay, remaining)
 
         delay_ms = int(round(delay * 1000))
         await self._ctx.sleep_with_telemetry(
@@ -284,6 +342,8 @@ class Grabber:
         self._monitor = ReturnTicketMonitor(self._ctx)
         self._executor = OrderExecutor(self._ctx, self._invoke_risk_handler)
         self._primary_target: TicketTarget | None = None
+        self._start_target: datetime | None = None
+        self._skip_start_burst = False
 
     async def _sync_server_time(self, label: str) -> None:
         """同步服务端时间偏移；失败时保留当前偏移，不影响抢票。"""
@@ -296,20 +356,57 @@ class Grabber:
             offset_ms = await self._client.sync_server_time()
         except Exception as exc:  # noqa: BLE001
             self._emit(f"{label}服务端时间同步失败，保留当前偏移: {exc}", "warn")
+            self._record_time_sync(label, "failed")
             return
         if offset_ms is None:
             self._emit(f"{label}服务端时间同步不可信，保留当前偏移", "warn")
+            self._record_time_sync(label, "untrusted")
             return
         self._emit(f"{label}服务端时间偏移估算 {offset_ms}ms", "info")
         self.status.time_offset_ms = offset_ms
         self._clock.set_offset_ms(offset_ms)
+        self._record_time_sync(label, "ok")
         self._emit_status()
+
+    def _record_time_sync(self, label: str, outcome: str) -> None:
+        self._recorder.record(
+            self.status,
+            "time_sync",
+            endpoint="time_sync",
+            outcome=outcome,
+            diagnostics={"label": label},
+        )
+
+    def _hot_project_hint(self, project: ticket.Project | None) -> None:
+        """热门项目的 createV2 常被网关 429；只提示，不改动请求协议。"""
+
+        if project is None or not project.hot_project:
+            return
+        cookies = getattr(self._client, "cookies", None) or {}
+        missing = [name for name in ("buvid3", "_uuid") if not cookies.get(name)]
+        message = "该演出为热门项目（hotProject），下单接口可能被网关直接 429 拦截"
+        if missing:
+            message += f"；当前 Cookie 缺少 {'、'.join(missing)}，建议从浏览器完整复制 Cookie"
+        self._emit(message, "warn")
+
+    def _should_skip_start_burst(self, late_seconds: float, primary_target: TicketTarget) -> bool:
+        """已错过开售且首发票档快照显示无票时，首发冲刺只会白白消耗限流额度。"""
+
+        if not self.config.return_monitor_enabled or self._start_target is None:
+            return False
+        if late_seconds <= _LATE_START_SKIP_SECONDS or self._primary_target is None:
+            return False
+        if self._primary_target_failed():
+            return False
+        return not grab_targets.looks_available(self.config, primary_target)
 
     async def _prepare_run(self) -> tuple[list[ticket.Buyer], TicketTarget, datetime | None]:
         """预热连接、解析购票信息，然后等待开抢。"""
 
         assert self._client is not None
         start_target = self._clock.parse(self.config.start_time, "开抢时间")
+        self._start_target = start_target
+        late_seconds = -self._clock.remaining_seconds(start_target) if start_target is not None else 0.0
         # 立即开抢或剩余时间太短时不等待时间同步，优先保证首单请求。
         if start_target is not None and self._clock.remaining_seconds(start_target) > MIN_SECONDS_FOR_TIME_SYNC:
             await self._sync_server_time("启动时")
@@ -345,6 +442,7 @@ class Grabber:
                 raise RuntimeError("监控截止时间已过期")
 
         buyers, pay_money = await self._resolve_prewarm_data()
+        self._hot_project_hint(self._ctx.last_project)
         if start_target is not None:
             remaining = self._clock.remaining_seconds(start_target)
             if remaining > MIN_SECONDS_FOR_TIME_SYNC:
@@ -352,6 +450,7 @@ class Grabber:
                 await self._sync_server_time("开抢前")
         self._ctx.current_pay_money = pay_money
         primary_target = self._primary_target or TicketTarget(
+            project_id=self.config.project_id,
             screen_id=self.config.screen_id,
             sku_id=self.config.sku_id,
             desc=f"sku_id={self.config.sku_id}",
@@ -367,7 +466,8 @@ class Grabber:
             monitor_targets = self._ctx.monitor_targets(project)
             self.status.last_monitor_candidates = grab_targets.format_monitor_candidates(monitor_targets)
             self._emit(
-                f"回流监控候选票档 {len(monitor_targets)} 个：{self.status.last_monitor_candidates}",
+                f"回流监控目标共 {len(grab_targets.monitor_target_refs(self.config))} 个，"
+                f"当前演出：{self.status.last_monitor_candidates}",
                 "info",
             )
             self._emit_status()
@@ -375,11 +475,37 @@ class Grabber:
             (
                 f"购票人 {len(buyers)} 人，首发票档 {primary_target.desc} "
                 f"票价 {primary_target.price / 100:.2f} 元"
-            ),
+            ) if not self._primary_target_failed() else f"购票人 {len(buyers)} 人，将直接监控其余有效目标",
             "info",
+        )
+        self._skip_start_burst = self._should_skip_start_burst(late_seconds, primary_target)
+        prewarm_project = self._ctx.last_project
+        self._recorder.record(
+            self.status,
+            "prewarm_done",
+            stock_status=grab_targets.format_stock_status(primary_target) if self._primary_target else "",
+            outcome="skip_start_burst" if self._skip_start_burst else "ready",
+            diagnostics={
+                "hot_project": True if prewarm_project is not None and prewarm_project.hot_project else None,
+                **self._start_delta_diagnostics(),
+            },
         )
 
         await self._clock.wait_until_start(start_target)
+        if self._skip_start_burst:
+            self._emit(
+                f"开售已过 {late_seconds:.0f}s 且首发票档显示无票，跳过首发冲刺，直接进入回流监控",
+                "warn",
+            )
+            self._recorder.record(
+                self.status,
+                "start_burst_skipped",
+                stock_status=grab_targets.format_stock_status(primary_target),
+                outcome="late_sold_out",
+                diagnostics=self._start_delta_diagnostics(),
+            )
+            return buyers, primary_target, deadline
+
         self._set_phase(GrabPhase.START_BURST)
         self._emit("开始抢票", "info")
         if self.config.return_monitor_enabled:
@@ -396,38 +522,77 @@ class Grabber:
         """执行首发冲刺与回流监控，直到停止或达到尝试上限。"""
 
         extra_params: dict[str, Any] = {}
-        initial_burst_pending = self.config.return_monitor_enabled
+        previous_target_key: tuple[int, int, int] | None = None
+        initial_burst_pending = (
+            self.config.return_monitor_enabled
+            and not self._primary_target_failed()
+            and not self._skip_start_burst
+        )
         next_burst_pause = 0.0
 
         while self.status.attempts < self.config.max_attempts:
+            if self._monitor_finished(deadline):
+                return
             burst_targets = [primary_target]
             if self.config.return_monitor_enabled:
                 if initial_burst_pending:
                     initial_burst_pending = False
-                    self._start_burst(GrabPhase.START_BURST)
+                    self._start_burst(GrabPhase.START_BURST, primary_target)
                 else:
                     assert deadline is not None
-                    if next_burst_pause > 0:
-                        await self._sleep_between_bursts(next_burst_pause, deadline)
-                        next_burst_pause = 0.0
                     monitor_result = await self._monitor.wait_for_return_ticket(deadline)
                     if not monitor_result:
                         return
                     burst_targets = list(monitor_result)
-                    self._start_burst(GrabPhase.RETURN_BURST)
+                    self._start_burst(GrabPhase.RETURN_BURST, burst_targets[0])
             else:
                 if next_burst_pause > 0:
                     await self._sleep_between_bursts(next_burst_pause, None)
                     next_burst_pause = 0.0
-                self._start_burst(GrabPhase.START_BURST)
+                self._start_burst(GrabPhase.START_BURST, primary_target)
 
             target_index = 0
             refreshed_return_targets = False
             while self.status.attempts < self.config.max_attempts:
-                target = burst_targets[min(target_index, len(burst_targets) - 1)]
-                result = await self._executor.attempt(buyers, target, extra_params)
-                if result.outcome is AttemptOutcome.STOP:
+                if self._monitor_finished(deadline):
                     return
+                target = burst_targets[min(target_index, len(burst_targets) - 1)]
+                target_key = (target.project_id or self.config.project_id, target.screen_id, target.sku_id)
+                if target_key != previous_target_key:
+                    # gaia_vtoken 只随本目标的重试使用，不携带到另一个演出或场次。
+                    extra_params.clear()
+                    previous_target_key = target_key
+                if self.strategy.burst is not None:
+                    self._set_phase(self.strategy.burst.phase)
+                self._ctx.set_active_target(target)
+                self._clear_retry_status()
+                self.status.effective_delay_ms = 0
+                self._emit_status()
+                result = await self._executor.attempt(buyers, target, extra_params)
+                if result.outcome is AttemptOutcome.SUCCESS:
+                    if not self._ctx.multi_target_mode:
+                        return
+                    if self._monitor_finished(deadline):
+                        return
+                    self.status.finished_reason = ""
+                    self._clear_retry_status()
+                    self._emit("此目标订单已生成，继续监控其余目标，请及时付款", "success")
+                    self._emit_status()
+                    next_burst_pause = self._pacing.interval_seconds()
+                    break
+                if result.outcome is AttemptOutcome.STOP:
+                    if self._ctx.multi_target_mode and result.code in {100016, 100017, 209001}:
+                        self._ctx.fail_target(target, self.status.last_message)
+                        self.status.finished_reason = ""
+                        self._emit("此目标不可购买，继续监控其余目标", "warn")
+                        self._emit_status()
+                        next_burst_pause = self._pacing.interval_seconds()
+                        break
+                    return
+                if self._ctx.multi_target_mode and result.retry_reason == "等待已有订单支付":
+                    # 一个目标被待支付订单阻塞时，让监控轮转到其他演出。
+                    next_burst_pause = result.retry_delay
+                    break
                 return_burst_active = (
                     self.config.return_monitor_enabled and self.strategy.in_return_burst()
                 )
@@ -435,7 +600,15 @@ class Grabber:
                 # 冲刺额度先于候选切换生效，避免结束后继续使用已清空的 burst。
                 if burst_decision.finished:
                     self._record_burst_finish(burst_decision)
-                    next_burst_pause = self._burst_pause_seconds(burst_decision, result)
+                    next_burst_pause = self._burst_pause_seconds(result, return_burst=return_burst_active)
+                    if (
+                        return_burst_active
+                        and not self._ctx.multi_target_mode
+                        and burst_decision.reason in {"rate_limit_wall", "attempt_wall"}
+                    ):
+                        # 额度耗尽说明这个演出刚有回流；下一轮监控先复查它，再恢复轮转。
+                        # 多目标模式按单次冲刺公平轮转，不做粘滞。
+                        self._monitor.prefer_project_once(target.project_id or self.config.project_id)
                     break
                 sold_out_result = (
                     result.outcome is AttemptOutcome.SOLD_OUT or result.kind is ResultKind.SOLD_OUT
@@ -452,13 +625,18 @@ class Grabber:
                             ),
                             "warn",
                         )
+                        await self._sleep_continue_burst(deadline, code=result.code)
                         continue
                     if self.status.attempts < self.config.max_attempts:
-                        await self._sleep_continue_burst()
+                        await self._sleep_continue_burst(deadline, code=result.code)
                         continue
                 if result.code == 100001 and return_burst_active and not refreshed_return_targets:
                     refreshed_return_targets = True
-                    refreshed_targets = await self._monitor.refresh_return_targets()
+                    self._monitor.defer_next_check(result.retry_delay, reason=result.retry_reason)
+                    refreshed_targets = await self._monitor.refresh_return_targets(
+                        deadline,
+                        project_id=target.project_id or self.config.project_id,
+                    )
                     if refreshed_targets:
                         burst_targets = refreshed_targets
                         target_index = 0
@@ -470,16 +648,46 @@ class Grabber:
                             "info",
                         )
                         continue
+                    # 复检失败/已售罄后丢弃旧候选；特别是监控触发限流时，
+                    # 不能拿旧的拥堵重试间隔继续 create 绕过共享冷却。
+                    # 复检已经消耗下单退避；后续间隔/冷却由监控自身保留。
+                    next_burst_pause = 0.0
+                    break
                 if sold_out_result and self.config.return_monitor_enabled:
                     if self.status.attempts < self.config.max_attempts:
-                        await self._sleep_continue_burst()
+                        await self._sleep_continue_burst(deadline, code=result.code)
                     continue
                 if self.status.attempts < self.config.max_attempts:
-                    await self._sleep_before_retry(result)
+                    await self._sleep_before_retry(result, deadline)
+
+            if self.config.return_monitor_enabled:
+                self.strategy.end_burst()
+                self._monitor.defer_next_check(
+                    next_burst_pause,
+                    reason=result.retry_reason,
+                    rate_limited=(
+                        result.kind is ResultKind.RATE_LIMIT or result.retry_reason == "风控处理失败"
+                    ),
+                )
+                next_burst_pause = 0.0
 
         self.status.finished_reason = "达到最大尝试次数"
         self._clear_retry_status()
         self._emit("已达到最大尝试次数，停止", "warn")
+
+    def _monitor_finished(self, deadline: datetime | None) -> bool:
+        """每轮监控与每次下单前检查共享终止条件。"""
+
+        if self._ctx.multi_target_mode and not self._ctx.has_pending_targets():
+            failed = sum(item.get("status") == "failed" for item in self.status.target_results)
+            self.status.finished_reason = "所有目标均已处理" if failed else "所有目标订单已生成"
+            self._clear_retry_status()
+            return True
+        if deadline is not None and self._clock.remaining_seconds(deadline) <= 0:
+            self.status.finished_reason = "达到监控截止时间"
+            self._clear_retry_status()
+            return True
+        return False
 
     async def _run(self) -> None:
         self._reset_run_state(running=True)
@@ -503,14 +711,17 @@ class Grabber:
             self.status.finished_reason = str(exc)
         finally:
             self.status.running = False
+            self._clear_retry_status()
+            self.status.effective_delay_ms = 0
             self._set_phase(GrabPhase.FINISHED)
             self._recorder.record(self.status, "run_finish", outcome=self.status.finished_reason or "finished")
             self._emit_status()
-            if not self.status.success and self.status.finished_reason != "已手动停止":
+            unfinished_multi = self._ctx.multi_target_mode and self._ctx.has_pending_targets()
+            if (not self.status.success or unfinished_multi) and self.status.finished_reason != "已手动停止":
                 reason = self.status.finished_reason or "任务已结束"
                 await self._send_notification(
                     "会员购抢票任务结束",
-                    f"{reason}\n已尝试 {self.status.attempts} 次。",
+                    f"{reason}\n已尝试 {self.status.attempts} 次，已生成 {len(self.status.orders)} 笔订单。",
                 )
             if self._client:
                 await self._client.aclose()

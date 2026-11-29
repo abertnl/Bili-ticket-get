@@ -96,6 +96,21 @@ class ServerConfig(BaseModel):
         return normalized
 
 
+class MonitorTargetConfig(BaseModel):
+    """一个独立的回流购票目标；名称仅用于展示，价格以实时查询为准。"""
+
+    project_id: int = Field(gt=0)
+    screen_id: int = Field(gt=0)
+    sku_id: int = Field(gt=0)
+    project_name: str = Field(default="", max_length=256)
+    screen_name: str = Field(default="", max_length=256)
+    sku_name: str = Field(default="", max_length=256)
+
+    @property
+    def key(self) -> tuple[int, int, int]:
+        return self.project_id, self.screen_id, self.sku_id
+
+
 class AppConfig(BaseModel):
     """整体配置。"""
 
@@ -129,7 +144,17 @@ class AppConfig(BaseModel):
     )
     return_monitor_enabled: bool = Field(default=False, description="是否启用回流票低频监控")
     return_monitor_sku_ids: list[int] = Field(default_factory=list, description="回流票监控候选票档 ID 列表")
+    return_monitor_targets: list[MonitorTargetConfig] = Field(
+        default_factory=list, max_length=50, description="额外回流目标，支持跨演出和跨场次",
+    )
+    return_monitor_continue_after_success: bool = Field(
+        default=False, description="成功后仅移除该目标，继续其余目标；每个目标独立下单",
+    )
     monitor_interval_ms: int = Field(default=5000, ge=1000, description="回流票监控间隔（毫秒）")
+    adaptive_monitor_enabled: bool = Field(
+        default=False,
+        description="自适应监控间隔：开售后 30 分钟或最近 5 分钟见过回流时 2–3s，其余时段放慢到 15–30s",
+    )
     monitor_end_time: str = Field(default="", max_length=64, description="回流票监控截止时间，ISO 格式")
 
     captcha_mode: str = Field(default="manual", description="极验处理方式：manual=半自动人工，rrocr=第三方打码")
@@ -160,6 +185,11 @@ class AppConfig(BaseModel):
         if any(sku_id <= 0 for sku_id in value):
             raise ValueError("return_monitor_sku_ids 必须是正整数")
         return list(dict.fromkeys(value))
+
+    @field_validator("return_monitor_targets")
+    @classmethod
+    def validate_monitor_targets(cls, value: list[MonitorTargetConfig]) -> list[MonitorTargetConfig]:
+        return list({target.key: target for target in value}.values())
 
 
 def load_config(path: Path | None = None) -> AppConfig:

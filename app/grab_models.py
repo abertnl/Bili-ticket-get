@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -46,6 +46,8 @@ class BurstState:
     create_attempts: int = 0
     rate_limits: int = 0
     sold_outs: int = 0
+    total_attempts: int = 0
+    max_total_attempts: int = 0
 
 
 class AttemptOutcome(str, Enum):
@@ -54,6 +56,7 @@ class AttemptOutcome(str, Enum):
     RETRY = "retry"
     SOLD_OUT = "sold_out"
     STOP = "stop"
+    SUCCESS = "success"
 
 
 @dataclass
@@ -79,6 +82,13 @@ class TicketTarget:
     sale_flag: str = ""
     num: int = 0
     order: int = 0
+    project_id: int = 0
+    project_name: str = ""
+    screen_name: str = ""
+
+    @property
+    def key(self) -> tuple[int, int, int]:
+        return self.project_id, self.screen_id, self.sku_id
 
 
 @dataclass
@@ -122,6 +132,13 @@ class GrabberStatus:
     target_sku_desc: str = ""
     monitor_target_count: int = 0
     last_monitor_candidates: str = ""
+    target_project_id: int = 0
+    target_screen_id: int = 0
+    orders: list[dict[str, Any]] = field(default_factory=list)
+    target_results: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return self.__dict__.copy()
+        data = self.__dict__.copy()
+        data["orders"] = [order.copy() for order in self.orders]
+        data["target_results"] = [result.copy() for result in self.target_results]
+        return data

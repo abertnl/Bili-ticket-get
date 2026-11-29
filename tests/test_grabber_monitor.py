@@ -386,6 +386,40 @@ class GrabberMonitorTests(GrabberTestCase):
     async def test_return_burst_limit_prevents_100001_candidate_refresh(self) -> None:
         await self._assert_return_burst_limit_before_candidate_change(100001)
 
+    async def test_late_start_with_sold_out_snapshot_skips_initial_burst(self) -> None:
+        buyers = [ticket.Buyer(buyer_id=1, name="Alice", tel="1", id_card="id")]
+        past = (datetime.now().astimezone() - timedelta(minutes=2)).isoformat(timespec="seconds")
+        for sale_flag, stock, expected_creates in (("已售罄", 0, 0), ("销售中", 1, 2)):
+            with self.subTest(sale_flag=sale_flag):
+                config = self.make_config()
+                config.return_monitor_enabled = True
+                config.max_attempts = 10
+                config.start_time = past
+                config.monitor_end_time = self.future_time()
+                events: list[dict] = []
+                grabber = Grabber(config, on_event=events.append)
+                project = ticket.Project(100, "show", [
+                    ticket.Screen(200, "screen", [ticket.TicketSku(300, "vip", 8800, sale_flag, stock)]),
+                ])
+                wait_for_return = AsyncMock(return_value=False)
+                create_order = AsyncMock(return_value=ticket.CreateResult(code=100009, message="库存不足"))
+
+                with (
+                    patch("app.grabber.BiliClient", FakeBiliClient),
+                    patch("app.grabber.ticket.get_buyers", new=AsyncMock(return_value=buyers)),
+                    patch("app.grabber.ticket.get_project", new=AsyncMock(return_value=project)),
+                    patch.object(ReturnTicketMonitor, "wait_for_return_ticket", new=wait_for_return),
+                    patch("app.grabber.ticket.prepare_order", new=AsyncMock(return_value=ok_prepare())),
+                    patch("app.grabber.ticket.create_order", new=create_order),
+                    patch("app.grabber.asyncio.sleep", new=AsyncMock()),
+                ):
+                    await grabber._run()
+
+                self.assertEqual(create_order.await_count, expected_creates)
+                wait_for_return.assert_awaited_once()
+                skipped = any("跳过首发冲刺" in event.get("message", "") for event in events)
+                self.assertEqual(skipped, expected_creates == 0)
+
     async def test_return_monitor_runs_initial_burst_before_monitoring(self) -> None:
         config = self.make_config()
         config.return_monitor_enabled = True

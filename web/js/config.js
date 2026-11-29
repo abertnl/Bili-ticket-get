@@ -1,6 +1,7 @@
 import { api, postJSON } from "./api.js";
 import { applyDateTime, applyStartTime, collectDateTime, collectStartTime } from "./datetime.js";
 import { $ } from "./dom.js";
+import { currentMonitorTargets, restoreMonitorTargets } from "./targets.js";
 import {
   currentReturnSkuIds,
   loadProject,
@@ -34,7 +35,10 @@ export function collectConfig() {
     sold_out_burst_attempts: parseInt($("soldOutBurstInput").value || "6", 10),
     return_monitor_enabled: returnMonitorEnabled,
     return_monitor_sku_ids: returnSkuIds,
+    return_monitor_targets: currentMonitorTargets(),
+    return_monitor_continue_after_success: $("returnMonitorContinueAfterSuccess").checked,
     monitor_interval_ms: parseInt($("monitorIntervalInput").value || "5000", 10),
+    adaptive_monitor_enabled: $("adaptiveMonitorEnabled").checked,
     monitor_end_time: collectDateTime(
       "monitorEndDateInput",
       "monitorEndTimeInput",
@@ -82,6 +86,7 @@ export async function loadConfig() {
   setSavedSelect("screenSelect", c.screen_id || 0, "场次");
   setSavedSelect("skuSelect", c.sku_id || 0, "票档");
   renderSavedReturnSkuIds(c.return_monitor_sku_ids || []);
+  restoreMonitorTargets(c.return_monitor_targets || [], c.return_monitor_continue_after_success || false);
   renderSavedBuyerIds(c.buyer_ids || []);
   $("contactNameInput").value = c.contact_name || "";
   $("contactTelInput").value = c.contact_tel || "";
@@ -97,6 +102,7 @@ export async function loadConfig() {
   $("soldOutBurstInput").value = c.sold_out_burst_attempts ?? 6;
   $("returnMonitorEnabled").checked = !!c.return_monitor_enabled;
   $("monitorIntervalInput").value = c.monitor_interval_ms || 5000;
+  $("adaptiveMonitorEnabled").checked = !!c.adaptive_monitor_enabled;
   applyDateTime(c.monitor_end_time, "monitorEndDateInput", "monitorEndTimeInput");
   $("captchaMode").value = c.captcha_mode || "manual";
   $("rrocrToken").value = c.rrocr_token || "";

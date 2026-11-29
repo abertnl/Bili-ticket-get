@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from .config import NotifyConfig
+from .config import MonitorTargetConfig, NotifyConfig
 
 SENSITIVE_PLACEHOLDER = "***"
 
@@ -66,7 +66,10 @@ class ConfigUpdate(BaseModel):
     sold_out_burst_attempts: int | None = Field(default=None, ge=1)
     return_monitor_enabled: bool | None = None
     return_monitor_sku_ids: list[int] | None = None
+    return_monitor_targets: list[MonitorTargetConfig] | None = Field(default=None, max_length=50)
+    return_monitor_continue_after_success: bool | None = None
     monitor_interval_ms: int | None = Field(default=None, ge=1000)
+    adaptive_monitor_enabled: bool | None = None
     monitor_end_time: str | None = Field(default=None, max_length=64)
     captcha_mode: Literal["manual", "rrocr"] | None = None
     rrocr_token: str | None = Field(default=None, max_length=512)

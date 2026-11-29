@@ -38,24 +38,29 @@ There is no project-local lint command. The GitHub Actions workflow in `.github/
 - `app/admin_auth.py` — Admin token authentication via cookie, `X-Admin-Token`, or `Authorization: Bearer`, origin checks, and failed-login throttling. Reads the current config through a provider on each check.
 - `app/api_schemas.py` — API request models, the config-update field whitelist, and the `SENSITIVE_PLACEHOLDER` sentinel shared with `config_service.py`.
 - `app/config_service.py` — Public config redaction (using that sentinel), sensitive update merging, and grab-start validation. Functions receive config explicitly and do not import the server.
-- `app/grabber.py` — Orchestrates one grab run (`Grabber`); ~520 lines that own only lifecycle and sequencing.
+- `app/grabber.py` — Orchestrates one grab run (`Grabber`), owning lifecycle and sequencing.
   - Lifecycle: prewarm wait → refresh `bili_ticket` → resolve buyers/price → wait for start time → attempt order loop (with optional return-ticket monitoring).
+  - With return monitoring enabled, a run started more than 5s after `start_time` whose primary-tier snapshot is not available skips the initial `START_BURST` and goes straight to monitoring. Immediate mode (empty `start_time`) always bursts. `hotProject` items log a warning, plus a hint about missing `buvid3`/`_uuid` cookies; request headers are not changed.
   - `_reset_run_state` rebuilds every per-run collaborator, so a second run never inherits the first one's state; `_run` owns cancellation, error handling, and client cleanup.
   - Keeps `_handle_risk` (it needs the captcha solver) and hands the executor `_invoke_risk_handler`, which resolves `_handle_risk` at call time so overrides take effect.
   - Emits events through a callback; `server.py` broadcasts these events over WebSocket.
+  - Multi-target continuation uses one account/session and serial ordering. Completed or failed targets are removed for this run; account errors stop the whole run. Target switches clear request-scoped captcha parameters.
 - `app/grab_context.py` — `GrabContext`, the per-run bundle of config, status, client, recorder, pacing, and clock, plus the shared status writes (`sleep_with_telemetry`, `set_active_target`, `available_monitor_targets`). Monitor and executor take this instead of six separate arguments.
 - `app/grab_order.py` — `OrderExecutor` runs one `prepare_order` + `create_order` attempt, classifies the result into an `AttemptResult`, and handles the success path (payment link, QR code, notification).
-  - Result codes are classified by `app/bili/errors.py` into `SUCCESS`, `RETRY`, `RATE_LIMIT`, `SOLD_OUT`, `RISK`, or `FATAL`.
+  - Result codes are classified by `app/bili/errors.py` (`classify_response`) into `SUCCESS`, `RETRY`, `RATE_LIMIT`, `SOLD_OUT`, `RISK`, or `FATAL`; a 412/429 carrying an `x-bili-gaia-vvoucher` is treated as `RISK`.
   - On `RISK`, calls the injected risk callback and retries with the returned `gaia_vtoken`.
-- `app/grab_monitor.py` — `ReturnTicketMonitor` polls project detail at `monitor_interval_ms` until a candidate looks sellable or the deadline passes.
-- `app/grab_pacing.py` — `PacingController` (AIMD interval, rate-limit cooldown, network backoff) and `PrepareTokenCache` (short-lived token reuse, scoped per SKU). Constructed with the run's `GrabberStatus` so counters and broadcasts stay in step.
+  - Rate-limit waits honor a numeric `Retry-After`, clamped to 1–60s. During `START_BURST`, `NOT_OPEN_CODES` (100041/80110765) get up to 8 consecutive 100ms retries without counting congestion or adjusting AIMD.
+  - Failed responses write gateway diagnostics (`http_status`, `retry_after`, `trace_id`, `bili_status_code`, a redacted `error_preview`, `v_voucher_present`) to telemetry; the voucher value itself is never written.
+  - Confirmed orders are appended to `status.orders` before payment/notification awaits. In continuation mode, pending-order hints do not complete the current target; duplicate order IDs cannot complete another target.
+- `app/grab_monitor.py` — `ReturnTicketMonitor` groups targets by project and rotates project queries under a shared `monitor_interval_ms` and cooldown. Refresh requests use the same scheduler; completed targets are excluded. `prefer_project_once` makes the next check revisit one project; the grabber uses it after a return burst hits `rate_limit_wall`/`attempt_wall`, but not in multi-target mode, which keeps fair one-attempt rotation. Opt-in `adaptive_monitor_enabled` uses 2–3s for 30 min after `start_time` (or after run start if there is no start time) and for 5 min after an `available` check, and 15–30s with ±10% jitter otherwise. Only `time.monotonic` and the `random` module are used, so tests can patch them.
+- `app/grab_pacing.py` — `PacingController` (AIMD interval, rate-limit cooldown, network backoff, `decay_if_idle`: after the scheduled cooldown ends, 20s without rate limits decrements the streak once and 60s resets it) and `PrepareTokenCache` (short-lived token reuse, scoped by project/screen/SKU). Constructed with the run's `GrabberStatus` so counters and broadcasts stay in step.
 - `app/grab_clock.py` — `GrabClock`: server time offset, the coarse prewarm wait, and the start countdown that switches to millisecond polling in the last 3 seconds.
 - `app/grab_targets.py` — Pure functions over `ticket.Project`: tier lookup, monitor candidate resolution, and the sale-flag/stock heuristics. No state, no I/O.
 - `app/grab_models.py` — Grab phases, status, targets, and attempt/burst result dataclasses; original imports from `app.grabber` remain supported.
 - `app/grab_strategy.py` — `BalancedStrategyController`, burst limits, and burst-phase queries such as `in_return_burst()`, independent of the server and HTTP client.
-- `app/grab_reporting.py` — `RunRecorder` owns JSONL output and elapsed time. `build_report` provides the same schema for empty and active reports; the exposed fields are the explicit `_REPORT_FIELDS` whitelist, so `GrabberStatus` fields not listed there stay internal. File write failures do not interrupt grabbing.
+- `app/grab_reporting.py` — `RunRecorder` owns JSONL output and elapsed time. Files roll over at `_MAX_SEGMENT_BYTES` (20MB) to `<run_id>.2.jsonl`, `.3.jsonl`, ...; `telemetry_path` stays on the first segment. Lifecycle events: `time_sync`, `prewarm_done`, `burst_start`, `start_burst_skipped` (with `delta_from_start_ms` when a start time is set). Repeated unchanged monitor events are sampled at most once per minute, and routine monitor waits are omitted from telemetry; retry events record only their explicit response code. `build_report` provides the same schema for empty and active reports; the exposed fields are the explicit `_REPORT_FIELDS` whitelist, so `GrabberStatus` fields not listed there stay internal. File write failures do not interrupt grabbing.
 - `app/time_utils.py` — Shared local-time parsing; callers retain their own error messages and exception types.
-- `app/config.py` — Pydantic v2 models (`AppConfig`, `NotifyConfig`, `ServerConfig`) and JSON persistence.
+- `app/config.py` — Pydantic v2 models (`AppConfig`, `MonitorTargetConfig`, `NotifyConfig`, `ServerConfig`) and JSON persistence. `return_monitor_targets` supplements the primary/legacy SKU targets; `return_monitor_continue_after_success` defaults to false for compatibility.
 - `app/notify.py` — Sends payment reminders through Bark, Server酱, or macOS Messages.
 
 ### Bilibili integration (`app/bili/`)
@@ -77,6 +82,7 @@ Static HTML/JS/CSS served by FastAPI, communicating over REST plus a WebSocket (
 
 - `dom.js` / `api.js` / `log.js` — the `$` helper, fetch wrapper with 401 redirect, and the log pane.
 - `tabs.js`, `login.js`, `datetime.js`, `project.js`, `config.js`, `captcha.js`, `monitor.js`, `ws.js` — one concern each.
+- `targets.js` — independent cross-project target picker and saved target list; `orders.js` — multiple orders, official HTTPS payment links, and target results.
 - `main.js` — loads config (which also validates the admin token) before opening the WebSocket.
 
 The dependency graph is acyclic; `addLog` lives in its own module so `monitor.js` and `captcha.js` never import each other.
@@ -94,6 +100,7 @@ Tests use `unittest` (run by pytest) and are split by the module under test. The
 - `tests/test_server_api.py`, `test_startup.py`, `test_notify.py`, `test_frontend_assets.py` — app surface.
 - `tests/test_bili_{auth,client,errors,ticket}.py` — the Bilibili integration layer.
 - `tests/test_backend_boundaries.py` — report consistency, dynamic auth config, cancellation, repeated runs, telemetry failures, and shared time parsing.
+- `tests/test_multi_*.py` — multi-target config, monitoring fairness, token/price isolation, partial success, cooldowns, and completion rules.
 
 When modifying the grabber or server, prefer regression tests that patch `app.grabber.ticket.*`, `app.grabber.BiliClient`, and `app.grabber.notify.send_all` rather than relying on live Bilibili calls.
 

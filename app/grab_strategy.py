@@ -24,7 +24,9 @@ class BalancedStrategyController:
         self.phase = phase
         return phase
 
-    def start_burst(self, phase: GrabPhase, configured_return_attempts: int) -> None:
+    def start_burst(
+        self, phase: GrabPhase, configured_return_attempts: int, *, bound_prepare_attempts: bool = False,
+    ) -> None:
         self.phase = phase
         if phase is GrabPhase.RETURN_BURST:
             max_attempts = max(1, min(configured_return_attempts, _RETURN_BURST_ATTEMPTS))
@@ -33,6 +35,7 @@ class BalancedStrategyController:
                 max_create_attempts=max_attempts,
                 max_rate_limits=_RETURN_BURST_RATE_LIMITS,
                 max_sold_outs=max_attempts,
+                max_total_attempts=max_attempts if bound_prepare_attempts else 0,
             )
             return
 
@@ -41,6 +44,7 @@ class BalancedStrategyController:
             max_create_attempts=_INITIAL_BURST_ATTEMPTS,
             max_rate_limits=_INITIAL_BURST_RATE_LIMITS,
             max_sold_outs=_INITIAL_BURST_SOLD_OUTS,
+            max_total_attempts=_INITIAL_BURST_ATTEMPTS if bound_prepare_attempts else 0,
         )
 
     def in_return_burst(self) -> bool:
@@ -48,10 +52,16 @@ class BalancedStrategyController:
 
         return self.burst is not None and self.burst.phase is GrabPhase.RETURN_BURST
 
+    def end_burst(self) -> None:
+        """主动交回监控时丢弃本轮额度，下一次发现库存再开始新一轮。"""
+
+        self.burst = None
+
     def record_attempt(self, result: AttemptResult) -> BurstDecision:
         if self.burst is None:
             return BurstDecision()
 
+        self.burst.total_attempts += 1
         if result.endpoint == "create":
             self.burst.create_attempts += 1
         if result.kind is ResultKind.RATE_LIMIT:
@@ -65,6 +75,8 @@ class BalancedStrategyController:
         elif self.burst.sold_outs >= self.burst.max_sold_outs:
             reason = "sold_out_wall"
         elif self.burst.create_attempts >= self.burst.max_create_attempts:
+            reason = "attempt_wall"
+        elif self.burst.max_total_attempts and self.burst.total_attempts >= self.burst.max_total_attempts:
             reason = "attempt_wall"
 
         decision = BurstDecision(

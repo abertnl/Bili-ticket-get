@@ -34,7 +34,11 @@ ERROR_MESSAGES: dict[int, str] = {
     900002: "当前请求较多，请稍后再试",
     209001: "本项目需要联系人信息或暂不支持当前购买方式",
     429: "请求过于频繁（429），降低频率后会自动重试",
+    80110765: "暂未开放购买（开售时刻边界）",
 }
+
+# 开售点前后服务端仍判定“未开售”的错误码：开抢冲刺内短间隔重试。
+NOT_OPEN_CODES = frozenset({100041, 80110765})
 
 
 class ResultKind(str, Enum):
@@ -79,3 +83,12 @@ def classify(code: int) -> ResultKind:
         return ResultKind.SOLD_OUT
     # 其余（繁忙、9000xx 等）默认重试
     return ResultKind.RETRY
+
+
+def classify_response(code: int, v_voucher: str = "") -> ResultKind:
+    """412/429 若同时下发 gaia 凭据，说明可以通过人机验证解除，按风控处理。"""
+
+    kind = classify(code)
+    if kind is ResultKind.RATE_LIMIT and v_voucher:
+        return ResultKind.RISK
+    return kind

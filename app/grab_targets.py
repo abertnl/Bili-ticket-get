@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .bili import ticket
-from .config import AppConfig
+from .config import AppConfig, MonitorTargetConfig
 from .grab_models import TicketTarget
 
 # 售罄类文案出现即判定不可售，优先级高于库存数字。
@@ -21,6 +21,7 @@ def target_from_sku(config: AppConfig, sku: ticket.TicketSku, order: int) -> Tic
         sale_flag=sku.sale_flag,
         num=sku.num,
         order=order,
+        project_id=config.project_id,
     )
 
 
@@ -33,36 +34,67 @@ def monitor_sku_ids(config: AppConfig) -> list[int]:
     return ids or [config.sku_id]
 
 
+def monitor_target_refs(config: AppConfig) -> list[MonitorTargetConfig]:
+    """合并旧同场次候选、主票档和显式目标，按完整身份去重。"""
+
+    refs: dict[tuple[int, int, int], MonitorTargetConfig] = {}
+    if config.project_id > 0 and config.screen_id > 0:
+        for sku_id in monitor_sku_ids(config):
+            if sku_id > 0:
+                ref = MonitorTargetConfig(project_id=config.project_id, screen_id=config.screen_id, sku_id=sku_id)
+                refs[ref.key] = ref
+    for ref in config.return_monitor_targets:
+        if ref.key not in refs:
+            refs[ref.key] = ref
+        else:
+            # 重复项不改变优先顺序，但保留浏览器提供的展示名称。
+            current = refs[ref.key]
+            refs[ref.key] = current.model_copy(update={
+                name: getattr(current, name) or getattr(ref, name)
+                for name in ("project_name", "screen_name", "sku_name")
+            })
+    return list(refs.values())
+
+
+def target_from_ref(ref: MonitorTargetConfig, project: ticket.Project, order: int = 0) -> TicketTarget:
+    """用一次项目查询结果解析目标，票价和库存以响应为准。"""
+
+    for screen in project.screens:
+        if screen.screen_id != ref.screen_id:
+            continue
+        for sku in screen.skus:
+            if sku.sku_id == ref.sku_id:
+                return TicketTarget(
+                    screen_id=screen.screen_id, sku_id=sku.sku_id, desc=sku.desc,
+                    price=sku.price, sale_flag=sku.sale_flag, num=sku.num, order=order,
+                    project_id=ref.project_id, project_name=project.name or ref.project_name,
+                    screen_name=screen.name or ref.screen_name,
+                )
+    raise RuntimeError("未匹配到指定场次/票档，请重新加载演出并选择票档")
+
+
 def find_target(
     config: AppConfig,
     project: ticket.Project,
     sku_id: int,
     order: int = 0,
 ) -> TicketTarget:
-    for screen in project.screens:
-        if screen.screen_id != config.screen_id:
-            continue
-        for sku in screen.skus:
-            if sku.sku_id == sku_id:
-                return target_from_sku(config, sku, order)
-    raise RuntimeError("未匹配到指定场次/票档，请重新加载演出并选择票档")
+    ref = MonitorTargetConfig(project_id=config.project_id, screen_id=config.screen_id, sku_id=sku_id)
+    return target_from_ref(ref, project, order)
 
 
 def monitor_targets_from_project(config: AppConfig, project: ticket.Project) -> list[TicketTarget]:
-    """按配置顺序解析全部候选票档；任一票档不在当前场次即报错。"""
+    """只解析当前项目的候选；单个目标缺失不丢弃其他场次的结果。"""
 
-    wanted_ids = monitor_sku_ids(config)
-    found: dict[int, TicketTarget] = {}
-    for order, sku_id in enumerate(wanted_ids):
+    found: list[TicketTarget] = []
+    for order, ref in enumerate(monitor_target_refs(config)):
+        if ref.project_id != project.project_id:
+            continue
         try:
-            found[sku_id] = find_target(config, project, sku_id, order)
+            found.append(target_from_ref(ref, project, order))
         except RuntimeError:
             continue
-
-    missing = [str(sku_id) for sku_id in wanted_ids if sku_id not in found]
-    if missing:
-        raise RuntimeError(f"回流候选票档不在当前场次中: {', '.join(missing)}")
-    return [found[sku_id] for sku_id in wanted_ids]
+    return found
 
 
 def available_targets(config: AppConfig, targets: list[TicketTarget]) -> list[TicketTarget]:
@@ -89,7 +121,8 @@ def sku_looks_available(config: AppConfig, sku: ticket.TicketSku) -> bool:
 
 def format_stock_status(target: TicketTarget) -> str:
     sale_flag = target.sale_flag or "状态未知"
-    return f"{target.desc} {sale_flag} 库存提示 {target.num}"
+    label = " / ".join(part for part in (target.project_name, target.screen_name, target.desc) if part)
+    return f"{label} {sale_flag} 库存提示 {target.num}"
 
 
 def format_monitor_candidates(targets: list[TicketTarget]) -> str:

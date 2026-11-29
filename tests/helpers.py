@@ -89,11 +89,13 @@ class _FakeResponse:
         payload: dict | None = None,
         raise_json: bool = False,
         headers: dict[str, str] | None = None,
+        text: str = "",
     ) -> None:
         self.status_code = status_code
         self._payload = payload or {}
         self._raise_json = raise_json
         self.headers = headers or {}
+        self.text = text
 
     def json(self) -> dict:
         if self._raise_json:

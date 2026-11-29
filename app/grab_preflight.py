@@ -42,9 +42,14 @@ async def preflight_grab_config(config: AppConfig) -> str | None:
             if isinstance(result, BaseException):
                 raise result
         project, buyers = results
-        target = grab_targets.find_target(config, project, config.sku_id, 0)
-        if target.price <= 0:
-            return "票价无效，请重新加载演出并选择票档"
+        try:
+            target = grab_targets.find_target(config, project, config.sku_id, 0)
+            if target.price <= 0:
+                raise RuntimeError("票价无效，请重新加载演出并选择票档")
+        except RuntimeError:
+            # 多目标由运行阶段逐项记录失效目标，主票档失效不妨碍其他目标启动。
+            if not (config.return_monitor_enabled and config.return_monitor_continue_after_success):
+                raise
         buyer_error = _validate_buyers(config, buyers)
         if buyer_error:
             return buyer_error
